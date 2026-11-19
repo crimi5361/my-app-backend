@@ -3,6 +3,9 @@ const router = express.Router();
 const etudiantController = require('../controllers/donneeespaceetudiant.controller');
 const { uploadStudentFiles } = require('../middleware/upload');
 const authenticateToken = require('../middleware/auth.middleware');
+// Cloisonnement des dossiers (Phase 0, lot A) : un étudiant n'accède qu'au sien,
+// le personnel conserve ses accès. Voir middleware/dossierEtudiant.middleware.js.
+const { proprietaireDossier } = require('../middleware/dossierEtudiant.middleware');
 
 /**
  * @swagger
@@ -279,7 +282,7 @@ const authenticateToken = require('../middleware/auth.middleware');
  *       500:
  *         description: Erreur serveur
  */
-router.get('/profile/:id', authenticateToken, etudiantController.getStudentProfile);
+router.get('/profile/:id', authenticateToken, proprietaireDossier('id'), etudiantController.getStudentProfile);
 
 /**
  * @swagger
@@ -322,7 +325,7 @@ router.get('/profile/:id', authenticateToken, etudiantController.getStudentProfi
  *       500:
  *         description: Erreur serveur
  */
-router.get('/infoProfile/:id', authenticateToken, etudiantController.getinfoProfile);
+router.get('/infoProfile/:id', authenticateToken, proprietaireDossier('id'), etudiantController.getinfoProfile);
 
 /**
  * @swagger
@@ -388,7 +391,7 @@ router.get('/infoProfile/:id', authenticateToken, etudiantController.getinfoProf
  *       500:
  *         description: Erreur serveur
  */
-router.post('/mise-a-jour-profile/:id', authenticateToken, etudiantController.updateStudentProfile);
+router.post('/mise-a-jour-profile/:id', authenticateToken, proprietaireDossier('id'), etudiantController.updateStudentProfile);
 
 /**
  * @swagger
@@ -397,8 +400,8 @@ router.post('/mise-a-jour-profile/:id', authenticateToken, etudiantController.up
  *     summary: Mettre à jour la photo de profil d'un étudiant
  *     description: |
  *       Met à jour la photo de profil de l'étudiant.
- *       - Formats acceptés : JPG, JPEG, PNG
- *       - Taille maximale : 2MB
+ *       - Formats acceptés : JPG, JPEG, PNG, WEBP
+ *       - Taille maximale : 5 Mo
  *       - L'ancienne photo est automatiquement supprimée
  *       - La nouvelle photo est stockée dans `/uploads/photos/`
  *     tags: [Espace Étudiant]
@@ -420,7 +423,7 @@ router.post('/mise-a-jour-profile/:id', authenticateToken, etudiantController.up
  *               photo:
  *                 type: string
  *                 format: binary
- *                 description: Fichier photo (JPG, JPEG, PNG - max 2MB)
+ *                 description: Fichier photo (JPG, JPEG, PNG, WEBP - max 5 Mo)
  *     responses:
  *       200:
  *         description: Photo mise à jour avec succès
@@ -441,13 +444,31 @@ router.post('/mise-a-jour-profile/:id', authenticateToken, etudiantController.up
  *         description: |
  *           Erreur de validation :
  *           - Aucun fichier fourni
- *           - Format invalide (uniquement JPG, JPEG, PNG)
- *           - Fichier trop volumineux (> 2MB)
+ *           - Format invalide (uniquement JPG, JPEG, PNG, WEBP)
+ *           - Fichier trop volumineux (> 5 Mo)
  *       404:
  *         description: Étudiant non trouvé
  *       500:
  *         description: Erreur serveur
  */
-router.post('/profile/:id/photo', authenticateToken, uploadStudentFiles().single('photo'), etudiantController.updateStudentPhoto);
+const uploadStudentPhotoMiddleware = (req, res, next) => {
+  uploadStudentFiles().single('photo')(req, res, (err) => {
+    if (err) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(400).json({
+          success: false,
+          message: 'La photo ne doit pas dépasser 5 Mo'
+        });
+      }
+      return res.status(400).json({
+        success: false,
+        message: err.message || 'Erreur lors du téléchargement de la photo'
+      });
+    }
+    next();
+  });
+};
+
+router.post('/profile/:id/photo', authenticateToken, proprietaireDossier('id'), uploadStudentPhotoMiddleware, etudiantController.updateStudentPhoto);
 
 module.exports = router;

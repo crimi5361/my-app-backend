@@ -1,6 +1,8 @@
 const db = require('../config/db.config');
+const { estEtudiant } = require('../middleware/dossierEtudiant.middleware');
 const path = require('path');
 const fs = require('fs');
+const bcrypt = require('bcrypt');
 
 exports.getStudentProfile = async (req, res) => {
   try {
@@ -64,6 +66,16 @@ exports.getStudentProfile = async (req, res) => {
     }
 
     const studentData = result.rows[0];
+
+    // Vérifier si l'étudiant utilise encore le mot de passe initial par défaut (@elites@)
+    let motDePasseInitial = false;
+    if (studentData.password) {
+      try {
+        motDePasseInitial = await bcrypt.compare('@elites@', studentData.password);
+      } catch (errBcrypt) {
+        console.error('Erreur comparaison mot de passe initial:', errBcrypt);
+      }
+    }
 
     // Structurer la réponse de manière organisée
     const formattedResponse = {
@@ -141,6 +153,9 @@ exports.getStudentProfile = async (req, res) => {
         departement_id: studentData.site_id,
         matricule_iipea: studentData.matricule_iipea,
         ip_ministere: studentData.ip_ministere
+      },
+      securite: {
+        mot_de_passe_initial: motDePasseInitial
       }
     };
 
@@ -330,24 +345,61 @@ exports.getStudentProfile = async (req, res) => {
 // };
 
 // Mise à jour du profil étudiant
+// ─────────────────────────────────────────────────────────────────────────────
+// Liste blanche des champs du profil — Phase 0, lot A (2026-11-11)
+// ─────────────────────────────────────────────────────────────────────────────
+// Avant cette correction, le corps de la requête pilotait directement le UPDATE :
+// un étudiant pouvait modifier son `matricule`, son `ip_ministere` et sa
+// `date_naissance` — précisément les données imprimées sur les attestations
+// officielles. La requête se construit désormais à partir d'une liste figée.
+//
+// Clé = nom attendu dans le corps de la requête, valeur = colonne de `etudiant`.
+
+/** Ce qu'un étudiant peut changer lui-même, sans validation. */
+const CHAMPS_LIBRES_ETUDIANT = Object.freeze({
+  telephone: 'telephone',
+  lieu_residence: 'lieu_residence',
+  email_personnel: 'email_personnel',
+  contact_parent: 'contact_parent',
+  contact_parent_2: 'contact_parent_2',
+});
+
+/** Informations officielles, soumises à validation administrative.
+ *  La correspondance est CONSERVÉE ici — et non supprimée — parce qu'elle sera
+ *  l'entrée du futur circuit de demande de correction. Tant que ce circuit
+ *  n'existe pas, un étudiant ne peut pas écrire ces champs directement. */
+const CHAMPS_SOUS_VALIDATION = Object.freeze({
+  date_naissance: 'date_naissance',
+  lieu_naissance: 'lieu_naissance',
+  pays_naissance: 'pays_naissance',
+  matricule_menet: 'ip_ministere',
+  numero_table_bac: 'numero_table',
+  etablissement_origine: 'etablissement_origine',
+  serie_bac: 'serie_bac',
+  annee_bac: 'annee_bac',
+  sexe: 'sexe',
+});
+
+/** Réservé à l'administration. `matricule_mers` visait la colonne `matricule`. */
+const CHAMPS_ADMINISTRATION = Object.freeze({
+  matricule_mers: 'matricule',
+});
+
+/** Périmètre d'écriture de l'appelant. Un agent conserve le périmètre historique
+ *  de l'endpoint : la restriction vise l'étudiant, conformément à la demande, et
+ *  ne retire rien au personnel. */
+function champsAutorises(utilisateur) {
+  if (estEtudiant(utilisateur)) return CHAMPS_LIBRES_ETUDIANT;
+  return { ...CHAMPS_LIBRES_ETUDIANT, ...CHAMPS_SOUS_VALIDATION, ...CHAMPS_ADMINISTRATION };
+}
+
+
 exports.updateStudentProfile = async (req, res) => {
   try {
     const studentId = req.params.id;
-    const {
-      etablissement_origine,
-      date_naissance,
-      matricule_mers, // Correspond au champ matricule
-      numero_table_bac, // Correspond au champ numero_table
-      matricule_menet, // Correspond au champ ip_ministere
-      lieu_naissance,
-      sexe,
-      serie_bac,
-      annee_bac, // NOUVEAU CHAMP AJOUTÉ
-      lieu_residence,
-      pays_naissance
-    } = req.body;
 
-    console.log('Données reçues pour mise à jour:', req.body);
+    console.log('Mise à jour de profil demandée pour', req.params.id,
+      '— champs reçus :', Object.keys(req.body || {}).join(', ') || '(aucun)');
 
     // Vérifier que l'étudiant existe
     const studentCheck = await db.query(
@@ -362,80 +414,32 @@ exports.updateStudentProfile = async (req, res) => {
       });
     }
 
-    // Construction de la requête de mise à jour
+    // ── Construction de la requête : pilotée par la LISTE BLANCHE ──────────
+    // Tout champ absent de la liste est ignoré, quelle que soit la requête
+    // envoyée. Un étudiant qui forge un appel HTTP pour écrire son matricule ou
+    // son IP Ministère n'obtient donc aucun effet.
+    const autorises = champsAutorises(req.user);
     const updateFields = [];
     const values = [];
     let paramCount = 1;
+    const refuses = [];
 
-    if (etablissement_origine !== undefined) {
-      updateFields.push(`etablissement_origine = $${paramCount}`);
-      values.push(etablissement_origine);
+    for (const [champ, valeur] of Object.entries(req.body || {})) {
+      if (valeur === undefined) continue;
+      const colonne = autorises[champ];
+      if (!colonne) { refuses.push(champ); continue; }
+      updateFields.push(`${colonne} = $${paramCount}`);
+      values.push(valeur);
       paramCount++;
     }
 
-    if (date_naissance !== undefined) {
-      updateFields.push(`date_naissance = $${paramCount}`);
-      values.push(date_naissance);
-      paramCount++;
+    // Les écritures hors périmètre sont tracées : elles distinguent un frontend
+    // à mettre à jour d'une requête forgée.
+    if (refuses.length > 0) {
+      console.warn(`[profil] champs refusés pour l'étudiant ${studentId} ` +
+        `(rôle ${req.user?.role || 'inconnu'}) : ${refuses.join(', ')}`);
     }
 
-    // matricule_mers → champ matricule
-    if (matricule_mers !== undefined) {
-      updateFields.push(`matricule = $${paramCount}`);
-      values.push(matricule_mers);
-      paramCount++;
-    }
-
-    // numero_table_bac → champ numero_table
-    if (numero_table_bac !== undefined) {
-      updateFields.push(`numero_table = $${paramCount}`);
-      values.push(numero_table_bac);
-      paramCount++;
-    }
-
-    // matricule_menet → champ ip_ministere
-    if (matricule_menet !== undefined) {
-      updateFields.push(`ip_ministere = $${paramCount}`);
-      values.push(matricule_menet);
-      paramCount++;
-    }
-
-    if (lieu_naissance !== undefined) {
-      updateFields.push(`lieu_naissance = $${paramCount}`);
-      values.push(lieu_naissance);
-      paramCount++;
-    }
-
-    if (sexe !== undefined) {
-      updateFields.push(`sexe = $${paramCount}`);
-      values.push(sexe);
-      paramCount++;
-    }
-
-    if (serie_bac !== undefined) {
-      updateFields.push(`serie_bac = $${paramCount}`);
-      values.push(serie_bac);
-      paramCount++;
-    }
-
-    // NOUVEAU CHAMP - annee_bac
-    if (annee_bac !== undefined) {
-      updateFields.push(`annee_bac = $${paramCount}`);
-      values.push(annee_bac);
-      paramCount++;
-    }
-
-    if (lieu_residence !== undefined) {
-      updateFields.push(`lieu_residence = $${paramCount}`);
-      values.push(lieu_residence);
-      paramCount++;
-    }
-
-    if (pays_naissance !== undefined) {
-      updateFields.push(`pays_naissance = $${paramCount}`);
-      values.push(pays_naissance);
-      paramCount++;
-    }
 
     if (updateFields.length === 0) {
       return res.status(400).json({ 
@@ -457,7 +461,10 @@ exports.updateStudentProfile = async (req, res) => {
     const result = await db.query(query, values);
     const updatedStudent = result.rows[0];
 
-    console.log('Mise à jour réussie:', updatedStudent);
+    // `RETURNING *` ramène toute la ligne, empreinte du mot de passe comprise :
+    // on ne journalise que les colonnes réellement modifiées.
+    console.log(`[profil] étudiant ${studentId} — colonnes mises à jour :`,
+      updateFields.map(f => f.split(' = ')[0]).join(', '));
 
     // Vérifier si tous les champs requis sont maintenant remplis
     const requiredFields = [
@@ -496,6 +503,63 @@ exports.updateStudentProfile = async (req, res) => {
   }
 };
 
+/**
+ * Vérifie la signature binaire (magic bytes) du fichier d'image.
+ * Retourne le type MIME détecté ('image/jpeg', 'image/png', 'image/webp') ou null si signature inconnue/invalide.
+ *
+ * - JPEG : FF D8 FF
+ * - PNG  : 89 50 4E 47 0D 0A 1A 0A
+ * - WebP : RIFF (octets 0-3) + WEBP (octets 8-11)
+ */
+function detecterSignatureImage(filePath) {
+  let fd;
+  try {
+    const buffer = Buffer.alloc(12);
+    fd = fs.openSync(filePath, 'r');
+    const bytesRead = fs.readSync(fd, buffer, 0, 12, 0);
+    fs.closeSync(fd);
+    fd = null;
+
+    if (bytesRead >= 3 && buffer[0] === 0xFF && buffer[1] === 0xD8 && buffer[2] === 0xFF) {
+      return 'image/jpeg';
+    }
+
+    if (
+      bytesRead >= 8 &&
+      buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4E && buffer[3] === 0x47 &&
+      buffer[4] === 0x0D && buffer[5] === 0x0A && buffer[6] === 0x1A && buffer[7] === 0x0A
+    ) {
+      return 'image/png';
+    }
+
+    if (
+      bytesRead >= 12 &&
+      buffer[0] === 0x52 && buffer[1] === 0x49 && buffer[2] === 0x46 && buffer[3] === 0x46 && // 'RIFF'
+      buffer[8] === 0x57 && buffer[9] === 0x45 && buffer[10] === 0x42 && buffer[11] === 0x50   // 'WEBP'
+    ) {
+      return 'image/webp';
+    }
+
+    return null;
+  } catch (err) {
+    if (fd !== null && fd !== undefined) {
+      try { fs.closeSync(fd); } catch (_) {}
+    }
+    return null;
+  }
+}
+
+// Correspondance stricte entre extension déclarée et type MIME attendu selon signature binaire
+const MAP_EXTENSION_MIME = Object.freeze({
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp'
+});
+
+exports.detecterSignatureImage = detecterSignatureImage;
+exports.MAP_EXTENSION_MIME = MAP_EXTENSION_MIME;
+
 // Mise à jour de la photo de profil
 exports.updateStudentPhoto = async (req, res) => {
   console.log('=== DÉBUT MISE À JOUR PHOTO ===');
@@ -520,39 +584,56 @@ exports.updateStudentPhoto = async (req, res) => {
       });
     }
 
-    // Validation de la photo
-    const MAX_FILE_SIZE = 2 * 1024 * 1024; // 2MB
-    const allowedExtensions = ['.jpg', '.jpeg', '.png'];
-    const fileExt = path.extname(req.file.originalname).toLowerCase();
-
-    console.log('📁 Validation fichier:', {
-      originalname: req.file.originalname,
-      size: req.file.size,
-      extension: fileExt,
-      maxSize: MAX_FILE_SIZE
-    });
-
-    if (!allowedExtensions.includes(fileExt)) {
-      console.log('❌ Format invalide:', fileExt);
-      // Supprimer le fichier invalide
+    // 1. Validation de la taille (limite stricte 5 Mo = 5 * 1024 * 1024 octets inclus)
+    const MAX_FILE_SIZE = 5 * 1024 * 1024; // 5 Mo exacts (5 242 880 octets)
+    if (req.file.size > MAX_FILE_SIZE) {
+      console.log('❌ Taille excessive:', req.file.size);
       if (req.file.path && fs.existsSync(req.file.path)) {
         fs.unlinkSync(req.file.path);
       }
       return res.status(400).json({ 
         success: false,
-        message: 'Format de photo invalide. Formats acceptés: JPG, JPEG, PNG' 
+        message: 'La photo ne doit pas dépasser 5 Mo' 
       });
     }
 
-    if (req.file.size > MAX_FILE_SIZE) {
-      console.log('❌ Taille excessive:', req.file.size);
-      // Supprimer le fichier trop gros
+    // 2. Validation de l'extension
+    const fileExt = path.extname(req.file.originalname).toLowerCase();
+    const expectedMime = MAP_EXTENSION_MIME[fileExt];
+
+    if (!expectedMime) {
+      console.log('❌ Extension non autorisée:', fileExt);
       if (req.file.path && fs.existsSync(req.file.path)) {
         fs.unlinkSync(req.file.path);
       }
       return res.status(400).json({ 
         success: false,
-        message: 'La photo ne doit pas dépasser 2MB' 
+        message: 'Format de photo invalide. Formats acceptés : JPG, JPEG, PNG, WEBP' 
+      });
+    }
+
+    // 3. Validation de la signature binaire réelle (magic bytes)
+    // req.file.mimetype n'étant qu'un en-tête client non fiable, la vérification réelle
+    // inspecte les premiers octets sur le disque pour garantir l'intégrité du fichier.
+    const detectedMime = detecterSignatureImage(req.file.path);
+    console.log('🔍 Analyse binaire magic bytes:', {
+      extension: fileExt,
+      expectedMime,
+      detectedMime,
+      clientMime: req.file.mimetype
+    });
+
+    if (!detectedMime || detectedMime !== expectedMime) {
+      console.log('❌ Rejet sécurité : la signature binaire ne correspond pas au format annoncé', {
+        detectedMime,
+        expectedMime
+      });
+      if (req.file.path && fs.existsSync(req.file.path)) {
+        fs.unlinkSync(req.file.path);
+      }
+      return res.status(400).json({ 
+        success: false,
+        message: 'Le contenu du fichier ne correspond pas au format d\'image annoncé (JPG, PNG, WEBP valide requis).' 
       });
     }
 

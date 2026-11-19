@@ -13,17 +13,33 @@ exports.changePassword = async (req, res) => {
   const token = authHeader.split(' ')[1];
   let decoded;
   try {
-    decoded = jwt.verify(token, process.env.JWT_SECRET);
+    // Algorithme épinglé, même politique que middleware/auth.middleware.js :
+    // ce second point de vérification ne doit pas constituer une porte dérobée.
+    decoded = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] });
   } catch {
     return res.status(401).json({ message: 'Token expiré ou invalide.' });
   }
 
-  // ── 2. Bloquer les étudiants ───────────────────────────────────────────────
-  if (decoded.userType === 'etudiant') {
-    return res.status(403).json({
-      message: 'Les étudiants ne peuvent pas modifier leur mot de passe via cette interface.',
-    });
-  }
+  // ── 2. Déterminer le compte concerné ───────────────────────────────────────
+  // Phase 0 (2026-11-11) : les étudiants étaient refusés ici (403), sans aucune
+  // autre voie pour changer leur mot de passe. Ils sont désormais pris en charge.
+  //
+  // Un étudiant agit sur SON compte dans `etudiant`, un agent sur le sien dans
+  // `utilisateur` : seuls le nom de la table, la colonne d'empreinte et le
+  // contrôle de statut diffèrent. Tout le reste — vérification de l'ancien mot
+  // de passe, règles de robustesse, hachage bcrypt — est commun aux deux.
+  //
+  // Les deux marqueurs du jeton sont testés : `userType` est celui qu'émet
+  // auth.controller, `role` le double. Un jeton auquel il manquerait l'un des
+  // deux ne doit pas être traité comme un compte d'agent — sans quoi un étudiant
+  // viserait la ligne de `utilisateur` qui porte le même identifiant numérique.
+  const estCompteEtudiant =
+    decoded.userType === 'etudiant' || decoded.role === 'etudiant';
+
+  // Noms figés dans le code, jamais construits à partir d'une donnée reçue.
+  const COMPTE = estCompteEtudiant
+    ? { table: 'etudiant', colonne: 'password', verifierStatut: false }
+    : { table: 'utilisateur', colonne: 'mot_de_passe', verifierStatut: true };
 
   // ── 3. Valider le corps de la requête ─────────────────────────────────────
   const { oldPassword, newPassword } = req.body;
@@ -51,28 +67,42 @@ exports.changePassword = async (req, res) => {
 
   // ── 5. Récupérer l'utilisateur en base ────────────────────────────────────
   try {
+    // `empreinte` : alias commun aux deux tables, pour que la suite soit identique.
+    // La table `etudiant` n'a pas de colonne `statut` (vérifié) — le contrôle de
+    // compte actif reste donc propre aux agents, et aucune règle nouvelle n'est
+    // introduite pour les étudiants.
     const result = await db.query(
-      `SELECT id, nom, email, mot_de_passe, statut
-       FROM public.utilisateur
+      `SELECT id, ${COMPTE.colonne} AS empreinte
+              ${COMPTE.verifierStatut ? ', statut' : ''}
+       FROM public.${COMPTE.table}
        WHERE id = $1`,
       [decoded.id]
     );
 
     if (result.rows.length === 0) {
-      return res.status(404).json({ message: 'Utilisateur introuvable.' });
+      return res.status(404).json({ message: 'Compte introuvable.' });
     }
 
-    const utilisateur = result.rows[0];
+    const compte = result.rows[0];
 
-    // Sécurité supplémentaire : compte toujours actif ?
-    if (utilisateur.statut !== 'active') {
+    if (COMPTE.verifierStatut && compte.statut !== 'active') {
       return res.status(403).json({ message: 'Compte inactif. Opération refusée.' });
     }
 
+    if (!compte.empreinte) {
+      return res.status(409).json({
+        message: "Aucun mot de passe n'est défini sur ce compte. Contactez l'administration.",
+      });
+    }
+
     // ── 6. Vérifier l'ancien mot de passe ─────────────────────────────────
-    const isMatch = await bcrypt.compare(oldPassword, utilisateur.mot_de_passe);
+    const isMatch = await bcrypt.compare(oldPassword, compte.empreinte);
     if (!isMatch) {
-      return res.status(401).json({ message: 'Ancien mot de passe incorrect.' });
+      // 400 et non 401 (Phase 0) : le client traite tout 401 comme une session
+      // expirée et déconnecte (src/lib/api.ts). Avec un 401, se tromper de mot de
+      // passe actuel éjectait l'utilisateur au lieu d'afficher l'erreur. La
+      // session est bien valide ici — seule la saisie est fausse.
+      return res.status(400).json({ message: 'Ancien mot de passe incorrect.' });
     }
 
     // ── 7. Hacher le nouveau mot de passe ─────────────────────────────────
@@ -81,11 +111,13 @@ exports.changePassword = async (req, res) => {
 
     // ── 8. Mettre à jour en base ───────────────────────────────────────────
     await db.query(
-      `UPDATE public.utilisateur
-       SET mot_de_passe = $1
+      `UPDATE public.${COMPTE.table}
+       SET ${COMPTE.colonne} = $1
        WHERE id = $2`,
-      [hashedPassword, utilisateur.id]
+      [hashedPassword, compte.id]
     );
+
+    console.log(`[motdepasse] changement effectué — ${COMPTE.table} #${compte.id}`);
 
     // ── 9. Réponse succès ──────────────────────────────────────────────────
     return res.status(200).json({

@@ -36,14 +36,14 @@ const uploadStudentFiles = () => {
   return multer({
     storage: photoStorage,
     limits: {
-      fileSize: 8 * 1024 * 1024 // 8MB
+      fileSize: 5 * 1024 * 1024 // 5 Mo
     },
     fileFilter: (req, file, cb) => {
-      const allowedMimes = ['image/jpeg', 'image/jpg', 'image/png'];
+      const allowedMimes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
       if (allowedMimes.includes(file.mimetype)) {
         cb(null, true);
       } else {
-        cb(new Error('Format de photo invalide. Formats acceptés: JPG, JPEG, PNG'), false);
+        cb(new Error('Format de photo invalide. Formats acceptés: JPG, JPEG, PNG, WEBP'), false);
       }
     }
   });
