@@ -120,6 +120,11 @@ const apiRoutes = [
   { path: '/api/matiere',           route: require('./routes/matiere.routes') },
   { path: '/api/tarifs',            route: require('./routes/tarif.routes') },
   { path: '/api/CarteEtudiante',    route: require('./routes/cartes.routes') },
+  // Module « cartes étudiantes » (12/11/2026) : rendu recto/verso, impression en
+  // masse et vérification publique. Distinct de /api/CarteEtudiante ci-dessus,
+  // qui reste en place — celui-ci ne produit aucune carte, il liste des étudiants
+  // par classe et groupe, et alimente encore la page d'export photo.
+  { path: '/api/cartes-etudiantes', route: require('./routes/carteEtudiante.routes') },
 
   // Étudiants & inscriptions
   { path: '/api/etudiants',         route: require('./routes/etudiant.routes') },

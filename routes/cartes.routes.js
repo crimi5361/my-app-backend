@@ -3,13 +3,16 @@ const express = require('express');
 const router = express.Router();
 const carteController = require('../controllers/cartes.controller');
 const authenticateToken = require('../middleware/auth.middleware');
+const authorizeRoles = require('../middleware/authorize.middleware');
 
-// Routes pour la carte étudiante
-router.get('/classes', authenticateToken, carteController.getClasses);
-router.get('/classes/:classe_id/groupes', authenticateToken, carteController.getGroupesByClasse);
-router.get('/groupes/:groupe_id/etudiants', authenticateToken, carteController.getEtudiantsByGroupe);
-router.get('/etudiants/:etudiant_id', authenticateToken, carteController.getEtudiantDetails);
-router.get('/annees', authenticateToken, carteController.getAnneesAcademiques);
-router.get('/initial-data', authenticateToken, carteController.getCarteInitialData);
+// Routes d'administration pour la gestion et l'export des photos/cartes (strictement réservé ADMIN)
+const adminUniquement = [authenticateToken, authorizeRoles('admin')];
+
+router.get('/classes', adminUniquement, carteController.getClasses);
+router.get('/classes/:classe_id/groupes', adminUniquement, carteController.getGroupesByClasse);
+router.get('/groupes/:groupe_id/etudiants', adminUniquement, carteController.getEtudiantsByGroupe);
+router.get('/etudiants/:etudiant_id', adminUniquement, carteController.getEtudiantDetails);
+router.get('/annees', adminUniquement, carteController.getAnneesAcademiques);
+router.get('/initial-data', adminUniquement, carteController.getCarteInitialData);
 
 module.exports = router;
