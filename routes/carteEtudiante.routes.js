@@ -311,4 +311,36 @@ router.get('/etudiants', adminUniquement, controleur.getEtudiants);
  */
 router.post('/lot', adminUniquement, controleur.postLot);
 
+// ─── Verrouillage et déverrouillage global des photos étudiantes ─────────────
+
+/**
+ * @swagger
+ * /api/cartes-etudiantes/photos/verrouillage:
+ *   get:
+ *     summary: Obtenir le statut actuel du verrouillage des photos
+ *     tags: [Cartes étudiantes]
+ *     security: [{ bearerAuth: [] }]
+ *     responses:
+ *       200: { description: Statut du verrouillage }
+ *   post:
+ *     summary: Verrouiller ou déverrouiller la modification des photos (ADMIN uniquement)
+ *     tags: [Cartes étudiantes]
+ *     security: [{ bearerAuth: [] }]
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [verrouille]
+ *             properties:
+ *               verrouille: { type: boolean }
+ *     responses:
+ *       200: { description: État mis à jour }
+ *       400: { description: Paramètre manquant }
+ *       403: { description: Rôle insuffisant (seul ADMIN autorisé) }
+ */
+router.get('/photos/verrouillage', authenticateToken, controleur.getStatutVerrouillagePhotos);
+router.post('/photos/verrouillage', adminUniquement, controleur.postVerrouillagePhotos);
+
 module.exports = router;

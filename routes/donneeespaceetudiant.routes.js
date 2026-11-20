@@ -3,6 +3,7 @@ const router = express.Router();
 const etudiantController = require('../controllers/donneeespaceetudiant.controller');
 const { uploadStudentFiles } = require('../middleware/upload');
 const authenticateToken = require('../middleware/auth.middleware');
+const configurationSystemeService = require('../services/configurationSysteme.service');
 // Cloisonnement des dossiers (Phase 0, lot A) : un étudiant n'accède qu'au sien,
 // le personnel conserve ses accès. Voir middleware/dossierEtudiant.middleware.js.
 const { proprietaireDossier } = require('../middleware/dossierEtudiant.middleware');
@@ -451,6 +452,29 @@ router.post('/mise-a-jour-profile/:id', authenticateToken, proprietaireDossier('
  *       500:
  *         description: Erreur serveur
  */
+// Exécuté AVANT multer : un upload refusé n'écrit aucun fichier sur le disque.
+// Fermé par défaut : si l'état ne peut pas être lu (base indisponible, migration
+// 044 absente), l'upload est refusé en 503 plutôt qu'accepté à l'aveugle.
+const verifierPhotosNonVerrouillees = async (req, res, next) => {
+  let estVerrouille;
+  try {
+    estVerrouille = await configurationSystemeService.estVerrouillePhotos();
+  } catch (err) {
+    console.error('[photos] lecture du verrouillage impossible :', err.message);
+    return res.status(503).json({
+      success: false,
+      message: "La modification des photos est momentanément indisponible. Réessayez plus tard."
+    });
+  }
+  if (estVerrouille) {
+    return res.status(403).json({
+      success: false,
+      message: "La modification des photos de profil est temporairement suspendue par l'administration."
+    });
+  }
+  next();
+};
+
 const uploadStudentPhotoMiddleware = (req, res, next) => {
   uploadStudentFiles().single('photo')(req, res, (err) => {
     if (err) {
@@ -469,6 +493,16 @@ const uploadStudentPhotoMiddleware = (req, res, next) => {
   });
 };
 
-router.post('/profile/:id/photo', authenticateToken, proprietaireDossier('id'), uploadStudentPhotoMiddleware, etudiantController.updateStudentPhoto);
+// Consultation rapide du statut global de verrouillage des photos
+router.get('/statut-photos', authenticateToken, etudiantController.getStatutVerrouillagePhotos);
+
+router.post(
+  '/profile/:id/photo',
+  authenticateToken,
+  proprietaireDossier('id'),
+  verifierPhotosNonVerrouillees,
+  uploadStudentPhotoMiddleware,
+  etudiantController.updateStudentPhoto
+);
 
 module.exports = router;

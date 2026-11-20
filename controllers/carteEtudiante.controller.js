@@ -7,6 +7,7 @@
 
 const db = require('../config/db.config');
 const service = require('../services/carteEtudiante.service');
+const configurationSystemeService = require('../services/configurationSysteme.service');
 const {
   ECOLES,
   ETABLISSEMENT,
@@ -65,6 +66,12 @@ const erreurServeur = (res, contexte, error) => {
 // ─────────────────────────────────────────────────────────────────────────────
 exports.getConfiguration = async (req, res) => {
   try {
+    // Informatif : une panne de lecture ne doit pas priver les cartes de leur configuration.
+    const photosVerrouillees = await configurationSystemeService.estVerrouillePhotos().catch((err) => {
+      console.error('[cartes] lecture du verrouillage des photos :', err.message);
+      return null;
+    });
+
     // `ECOLES` est indexé par `ecole.code` ; le frontend reçoit la même table,
     // à laquelle il accède par ce même code.
     res.json({
@@ -77,6 +84,7 @@ exports.getConfiguration = async (req, res) => {
         format: FORMAT,
         verification: { url: VERIFICATION.url, etiquette: VERIFICATION.etiquette },
         lot_max: LOT_MAX,
+        photos_verrouillees: photosVerrouillees,
       },
     });
   } catch (error) {
@@ -457,5 +465,52 @@ exports.verifierCarte = async (req, res) => {
   } catch (error) {
     console.error('[cartes] verification :', error.message);
     return res.status(500).json({ success: false, message: 'Erreur lors de la vérification.' });
+  }
+};
+
+// ─── Verrouillage / Déverrouillage global des photos étudiantes ──────────────
+
+/**
+ * Récupère le statut actuel du verrouillage global des photos.
+ */
+exports.getStatutVerrouillagePhotos = async (req, res) => {
+  try {
+    const data = await configurationSystemeService.getStatutVerrouillagePhotos();
+    res.json({ success: true, data });
+  } catch (error) {
+    return erreurServeur(res, 'getStatutVerrouillagePhotos', error);
+  }
+};
+
+/**
+ * Verrouille ou déverrouille les photos étudiantes.
+ * Réservé exclusivement au rôle ADMIN.
+ */
+exports.postVerrouillagePhotos = async (req, res) => {
+  try {
+    const { verrouille } = req.body;
+    if (typeof verrouille !== 'boolean') {
+      return res.status(400).json({
+        success: false,
+        message: 'Le champ verrouille (booléen) est requis.',
+      });
+    }
+
+    const adminId = req.user?.id;
+    await configurationSystemeService.setStatutVerrouillagePhotos(
+      verrouille,
+      adminId
+    );
+    const statutComplet = await configurationSystemeService.getStatutVerrouillagePhotos();
+
+    res.json({
+      success: true,
+      message: verrouille
+        ? 'Les photos étudiantes ont été verrouillées avec succès.'
+        : 'Les photos étudiantes ont été déverrouillées avec succès.',
+      data: statutComplet,
+    });
+  } catch (error) {
+    return erreurServeur(res, 'postVerrouillagePhotos', error);
   }
 };

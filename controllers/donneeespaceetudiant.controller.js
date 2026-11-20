@@ -1,5 +1,15 @@
 const db = require('../config/db.config');
 const { estEtudiant } = require('../middleware/dossierEtudiant.middleware');
+const configurationSystemeService = require('../services/configurationSysteme.service');
+
+// Statut de verrouillage joint aux réponses de profil : purement informatif (le
+// refus réel est fait à l'upload). Une panne de lecture ne doit donc pas faire
+// échouer tout le profil — `null` signale « inconnu » sans mentir.
+const lireVerrouillagePourAffichage = () =>
+  configurationSystemeService.estVerrouillePhotos().catch((err) => {
+    console.error('[photos] lecture du verrouillage impossible :', err.message);
+    return null;
+  });
 const path = require('path');
 const fs = require('fs');
 const bcrypt = require('bcrypt');
@@ -78,6 +88,8 @@ exports.getStudentProfile = async (req, res) => {
     }
 
     // Structurer la réponse de manière organisée
+    const photosVerrouillees = await lireVerrouillagePourAffichage();
+
     const formattedResponse = {
       informations_personnelles: {
         id: studentData.id,
@@ -155,8 +167,10 @@ exports.getStudentProfile = async (req, res) => {
         ip_ministere: studentData.ip_ministere
       },
       securite: {
-        mot_de_passe_initial: motDePasseInitial
-      }
+        mot_de_passe_initial: motDePasseInitial,
+        photos_verrouillees: photosVerrouillees,
+      },
+      photos_verrouillees: photosVerrouillees,
     };
 
     res.status(200).json(formattedResponse);
@@ -567,6 +581,24 @@ exports.updateStudentPhoto = async (req, res) => {
   try {
     const studentId = req.params.id;
 
+    // 0. Contrôle de verrouillage global par l'administration. Second contrôle
+    //    après multer (le premier est dans la route) : couvre un verrouillage
+    //    survenu pendant la réception du fichier. Erreur de lecture = refus.
+    const estVerrouille = await configurationSystemeService.estVerrouillePhotos().catch((err) => {
+      console.error('[photos] lecture du verrouillage impossible :', err.message);
+      return true;
+    });
+    if (estVerrouille) {
+      console.log('⛔ Upload refusé : les photos étudiantes sont actuellement verrouillées.');
+      if (req.file && req.file.path && fs.existsSync(req.file.path)) {
+        try { fs.unlinkSync(req.file.path); } catch (_) {}
+      }
+      return res.status(403).json({
+        success: false,
+        message: "La modification des photos de profil est temporairement suspendue par l'administration."
+      });
+    }
+
     console.log('Student ID:', studentId);
     console.log('Fichier reçu:', req.file ? {
       originalname: req.file.originalname,
@@ -798,7 +830,12 @@ exports.getinfoProfile = async (req, res) => {
     });
 
     // Structurer la réponse selon le format attendu par le frontend
+    const photosVerrouillees = await lireVerrouillagePourAffichage();
     const responseData = {
+      photos_verrouillees: photosVerrouillees,
+      securite: {
+        photos_verrouillees: photosVerrouillees,
+      },
       informations_personnelles: {
         id: student.id,
         matricule: student.matricule,
@@ -838,6 +875,24 @@ exports.getinfoProfile = async (req, res) => {
       success: false,
       message: 'Erreur serveur lors de la récupération du profil',
       error: error.message 
+    });
+  }
+};
+
+// Consultation rapide du statut de verrouillage des photos
+exports.getStatutVerrouillagePhotos = async (req, res) => {
+  try {
+    const verrouille = await configurationSystemeService.estVerrouillePhotos();
+    res.status(200).json({
+      success: true,
+      photos_verrouillees: verrouille,
+    });
+  } catch (error) {
+    console.error('Erreur getStatutVerrouillagePhotos:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Erreur lors de la récupération du statut de verrouillage',
+      error: error.message,
     });
   }
 };
