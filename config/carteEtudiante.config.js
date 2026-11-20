@@ -87,31 +87,28 @@ const ETABLISSEMENT = Object.freeze({
   contacts: Object.freeze({
     scolarite_telephone: '+225 05 44 02 60 60',
     scolarite_email: 'secretariat@iipea.com',
-    site: 'www.myiipea.com',
+    site: 'www.iipea.com',
     urgence_telephone: '+225 07 08 08 87 87',
   }),
 });
 
-// Mentions légales du verso. Texte repris mot pour mot des maquettes validées.
-// Formulation du 12/11/2026. Elle remplace l'ancienne mention de propriété et de
-// restitution par deux paragraphes distincts. Le troisième, « En cas de perte »,
-// est CONSERVÉ : il s'adresse à qui trouve la carte, cas que la nouvelle
-// formulation ne couvre pas — elle traite la restitution par le titulaire.
+// Mentions légales du verso. Texte officiel validé par la direction.
+// Formule de conservation soigneuse pendant la durée du parcours académique.
 const MENTIONS_VERSO = Object.freeze({
   titre: 'CARTE STRICTEMENT PERSONNELLE',
   corps: Object.freeze([
     "Cette carte est la propriété exclusive de l'IIPEA. Elle est personnelle et ne "
       + 'peut être prêtée, cédée ou utilisée par une autre personne.',
-    'Elle doit être restituée au service de la scolarité à la fin du parcours '
-      + "académique de son titulaire ou à toute demande de l'établissement.",
-    'En cas de perte, merci de remettre cette carte au service de la scolarité.',
+    'Elle doit être conservée soigneusement par son titulaire pendant toute la durée '
+      + "de son parcours académique au sein de l'établissement.",
+    'En cas de perte, merci de vous rapprocher du service de la scolarité.',
   ]),
   // Mots mis en valeur dans le corps ci-dessus (rendu en gras/or par le composant).
   // Centralisés ici pour que le rendu n'embarque aucun texte en dur.
   emphases: Object.freeze([
     "propriété exclusive de l'IIPEA",
     'ne peut être prêtée, cédée ou utilisée par une autre personne',
-    'restituée',
+    'conservée soigneusement',
     'service de la scolarité',
   ]),
   authenticite: 'Authenticité',
