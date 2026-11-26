@@ -188,6 +188,11 @@ function construireCarte(ligne) {
 
     photo_url: cheminPhoto(ligne.photo_url),
 
+    // Site de rattachement DE L'ÉTUDIANT (sa position académique de l'année),
+    // imprimé au verso. Jamais celui de l'agent qui imprime, et jamais de site par
+    // défaut : absent, il reste null et la carte est signalée incomplète.
+    site: (ligne.site_nom || '').trim() || null,
+
     ecole: {
       code: ecole.sigle,
       code_base: ecole.code_base,
@@ -216,6 +221,7 @@ function construireCarte(ligne) {
     niveau: carte.niveau,
     valable_jusquau: carte.valable_jusquau,
     photo_url: carte.photo_url,
+    site: carte.site,
   };
   carte.champs_manquants = Object.keys(obligatoires).filter((c) => !obligatoires[c]);
   carte.complete = carte.champs_manquants.length === 0;
@@ -241,7 +247,8 @@ const SELECTION = `
          ec.code AS ecole_code,
          g.id    AS groupe_id,
          g.nom   AS groupe_nom,
-         cl.nom  AS classe_nom
+         cl.nom  AS classe_nom,
+         si.nom  AS site_nom
   FROM vue_position_academique e
   LEFT JOIN filiere f       ON f.id = e.id_filiere
   LEFT JOIN departement d   ON d.id = f.departement_id
@@ -250,6 +257,7 @@ const SELECTION = `
   LEFT JOIN anneeacademique a ON a.id = e.annee_academique_id
   LEFT JOIN groupe g        ON g.id = e.groupe_id
   LEFT JOIN classe cl       ON cl.id = g.classe_id
+  LEFT JOIN site si         ON si.id = e.site_id
 `;
 
 // Population filtrée. `siteId` et `ecoleScope` appliquent le cloisonnement de
