@@ -8,15 +8,48 @@ const authenticateToken = require('../middleware/auth.middleware');
 const authorizeRoles = require('../middleware/authorize.middleware');
 const staffOnly = [authenticateToken, authorizeRoles('admin', 'scolarite')];
 
-// Ces routes servent le rendu HTML via un formulaire (pas un fetch), le token
-// arrive donc dans req.body plutôt que dans le header Authorization.
-const bodyTokenToQuery = (req, res, next) => {
-    if (req.body?.token && !req.query.token) {
-        req.query.token = req.body.token;
+// Ces routes servent le rendu HTML via un formulaire POST (pas un fetch) : le
+// navigateur n'envoie alors ni en-tête Authorization ni x-access-token, et le jeton
+// arrive dans req.body.
+//
+// EXPRESS 5 : `req.query` est un ACCESSEUR recalculé à chaque lecture, et non un
+// objet mutable. L'ancien `req.query.token = req.body.token` était donc perdu
+// silencieusement (mesuré), et ces routes répondaient « Token manquant ». On recopie
+// le jeton dans un en-tête, qui est bien mutable et que `authenticateToken` lit déjà.
+//
+// L'authentification n'est ni désactivée ni contournée : le jeton passe ensuite par
+// jwt.verify (algorithme épinglé) puis par authorizeRoles. La reprise ne vaut que
+// pour ces quatre routes — rien n'est changé globalement.
+const bodyTokenToHeader = (req, res, next) => {
+    if (req.body?.token && !req.headers['x-access-token']) {
+        req.headers['x-access-token'] = req.body.token;
     }
     next();
 };
-const staffOnlyFromBody = [bodyTokenToQuery, authenticateToken, authorizeRoles('admin', 'scolarite')];
+const staffOnlyFromBody = [bodyTokenToHeader, authenticateToken, authorizeRoles('admin', 'scolarite')];
+
+const { creerVerificationPublique } = require('../middleware/verificationLimiter.middleware');
+const { journaliserErreur, rediger } = require('../services/journalSecurite.service');
+
+// Message d'erreur d'un traitement par lot, débarrassé des valeurs identifiantes de
+// l'étudiant concerné. On conserve le diagnostic — c'est le seul indice sur un échec
+// individuel au sein d'un lot — mais une erreur dont le texte reprendrait le nom, les
+// prénoms ou le matricule (ex. contrainte PostgreSQL citant une valeur) ne peut plus
+// les faire ressortir dans les journaux.
+const messageErreurLot = (error, student) => rediger(
+    String((error && error.message) || '').slice(0, 300),
+    [student?.nom, student?.prenoms, student?.matricule]
+        .filter(v => typeof v === 'string' && v.length >= 3)
+);
+const {
+    PORTEE,
+    MENTION_CORRESPONDANCE,
+    ECHEC_VERIFICATION,
+    reponsePubliqueMinimale
+} = require('../services/verificationPublique.service');
+
+const ROUTE_VERIFY = 'certificat_scolarite/verify';
+const verificationPublique = creerVerificationPublique(ROUTE_VERIFY);
 
 // === FONCTIONS AMÉLIORÉES ===
 function generateQRCodeValue(studentData) {
@@ -173,7 +206,7 @@ async function getCertificatData(studentId) {
 
         const result = await db.query(query, [studentId]);
         if (result.rows.length === 0) {
-            console.warn(`⚠️ Aucune donnée trouvée pour l'étudiant ID: ${studentId}`);
+            console.warn('⚠️ Aucune donnée de scolarité trouvée pour la requête');
             return null;
         }
 
@@ -245,7 +278,10 @@ function checkPhotoExists(photoUrl) {
         
         const exists = fs.existsSync(fullPath);
         if (!exists) {
-            console.log(`📸 Photo non trouvée: ${fullPath}`);
+            // Ni chemin absolu (il révèle l'arborescence du conteneur) ni nom de
+            // fichier (identifiant stable renvoyant à un étudiant précis). Le
+            // compteur photosDefaut porte déjà le volume côté génération en masse.
+            console.log('📸 Photo introuvable sur le disque');
         }
         return exists;
     } catch (error) {
@@ -288,10 +324,12 @@ async function prepareTemplateData(studentData, typeCertificat) {
     const originalPhotoUrl = studentData.informations_personnelles.photo_url;
     const photoUrlComplete = getCompletePhotoUrl(originalPhotoUrl);
 
+    // Nom retiré : les compteurs photosTrouvees / photosDefaut agrègent déjà
+    // l'information utile côté génération en masse.
     if (photoUrlComplete.includes('default-avatar')) {
-        console.log(`🔄 Photo par défaut pour: ${studentData.informations_personnelles.nom}`);
+        console.log('🔄 Photo par défaut appliquée');
     } else {
-        console.log(`✅ Photo trouvée pour: ${studentData.informations_personnelles.nom}`);
+        console.log('✅ Photo trouvée');
     }
 
     return {
@@ -362,11 +400,10 @@ router.post('/certificats/html/masse', staffOnlyFromBody, async (req, res) => {
             });
         }
 
-        // Afficher l'ordre alphabétique dans les logs
-        console.log('📝 Ordre alphabétique des étudiants:');
-        students.forEach((student, index) => {
-            console.log(`  ${index + 1}. ${student.nom} ${student.prenoms} (${student.matricule})`);
-        });
+        // Liste nominative retirée : nom, prénoms et matricule sont des données
+        // personnelles et n'ont pas à figurer dans les journaux du conteneur.
+        // Le tri lui-même est inchangé, seule sa trace l'est.
+        console.log(`📝 ${students.length} étudiants triés par ordre alphabétique`);
 
         const certificatsData = [];
         let succesCount = 0;
@@ -377,11 +414,11 @@ router.post('/certificats/html/masse', staffOnlyFromBody, async (req, res) => {
         // Préparer les données pour chaque étudiant avec gestion de la concurrence
         const promises = students.map(async (student, index) => {
             try {
-                console.log(`🔄 ${index + 1}/${students.length}: ${student.nom} ${student.prenoms}`);
+                console.log(`🔄 ${index + 1}/${students.length}`);
                 
                 const studentData = await getCertificatData(student.id);
                 if (!studentData) {
-                    console.log(`❌ Données manquantes pour ${student.nom} ${student.prenoms}`);
+                    console.log(`❌ Données manquantes pour l'étudiant ${index + 1}/${students.length}`);
                     echecCount++;
                     return null;
                 }
@@ -400,7 +437,7 @@ router.post('/certificats/html/masse', staffOnlyFromBody, async (req, res) => {
                 return templateData;
 
             } catch (error) {
-                console.error(`❌ Erreur étudiant ${student.nom} ${student.prenoms}:`, error.message);
+                console.error(`❌ Erreur sur l'étudiant ${index + 1}/${students.length} :`, messageErreurLot(error, student));
                 echecCount++;
                 return null;
             }
@@ -497,11 +534,10 @@ router.post('/certificats/html/masse/groupe', staffOnlyFromBody, async (req, res
             });
         }
 
-        // Afficher l'ordre alphabétique dans les logs
-        console.log('📝 Ordre alphabétique des étudiants du groupe:');
-        students.forEach((student, index) => {
-            console.log(`  ${index + 1}. ${student.nom} ${student.prenoms} (${student.matricule})`);
-        });
+        // Liste nominative retirée : nom, prénoms et matricule sont des données
+        // personnelles et n'ont pas à figurer dans les journaux du conteneur.
+        // Le tri lui-même est inchangé, seule sa trace l'est.
+        console.log(`📝 ${students.length} étudiants du groupe triés par ordre alphabétique`);
 
         const certificatsData = [];
         let succesCount = 0;
@@ -512,11 +548,11 @@ router.post('/certificats/html/masse/groupe', staffOnlyFromBody, async (req, res
         // Préparer les données pour chaque étudiant avec gestion de la concurrence
         const promises = students.map(async (student, index) => {
             try {
-                console.log(`🔄 ${index + 1}/${students.length}: ${student.nom} ${student.prenoms}`);
+                console.log(`🔄 ${index + 1}/${students.length}`);
                 
                 const studentData = await getCertificatData(student.id);
                 if (!studentData) {
-                    console.log(`❌ Données manquantes pour ${student.nom} ${student.prenoms}`);
+                    console.log(`❌ Données manquantes pour l'étudiant ${index + 1}/${students.length}`);
                     echecCount++;
                     return null;
                 }
@@ -535,7 +571,7 @@ router.post('/certificats/html/masse/groupe', staffOnlyFromBody, async (req, res
                 return templateData;
 
             } catch (error) {
-                console.error(`❌ Erreur étudiant ${student.nom} ${student.prenoms}:`, error.message);
+                console.error(`❌ Erreur sur l'étudiant ${index + 1}/${students.length} :`, messageErreurLot(error, student));
                 echecCount++;
                 return null;
             }
@@ -602,13 +638,24 @@ router.post('/certificats/html/masse/groupe', staffOnlyFromBody, async (req, res
     }
 });
 
-// Route de vérification de certificat améliorée
-router.get('/verify-certificat', async (req, res) => {
+// Vérification PUBLIQUE — aucune authentification.
+//
+// PORTÉE : confronte un identifiant et un code_unique au dossier étudiant.
+// N'ATTESTE PAS qu'IIPEA a délivré le document présenté — il n'existe aucun
+// registre des documents délivrés. La réponse ne doit jamais être présentée comme
+// une validation définitive d'authenticité. Mécanisme réel : registre + jeton
+// aléatoire par document (Lot 4).
+//
+// Justificatif présenté aujourd'hui : code_unique, faible — non contraint UNIQUE,
+// 43 valeurs partagées par 88 étudiants, 5 à 16 caractères, dérivé du nom, imprimé
+// en clair dans le QR. La divulgation est calibrée sur cette faiblesse.
+router.get('/verify-certificat', verificationPublique, async (req, res) => {
     try {
         const { id, code_unique, matricule } = req.query;
-        
-        // Validation des paramètres
-        if (!id || !code_unique) {
+
+        // Le garde numérique évite un 500 : `id` part dans une requête paramétrée
+        // contre une colonne integer, et `?id=abc` remonte une erreur Postgres 22P02.
+        if (!id || !code_unique || !/^\d{1,9}$/.test(String(id))) {
             return res.status(400).json({
                 success: false,
                 message: 'Les paramètres id et code_unique sont obligatoires'
@@ -616,44 +663,32 @@ router.get('/verify-certificat', async (req, res) => {
         }
 
         const studentData = await getCertificatData(id);
-        if (!studentData) {
-            return res.status(404).json({
-                success: false,
-                message: 'Certificat non trouvé'
-            });
+
+        // Un seul et même échec pour les trois causes possibles : sans cela, la
+        // différence 404 / 401 permet d'énumérer les identifiants étudiants
+        // existants sans connaître aucun code.
+        if (!studentData
+            || studentData.informations_personnelles.code_unique !== code_unique
+            || (matricule && studentData.informations_personnelles.matricule !== matricule)) {
+            return res.status(404).json(ECHEC_VERIFICATION);
         }
 
-        // Vérification du code unique
-        if (studentData.informations_personnelles.code_unique !== code_unique) {
-            return res.status(401).json({
-                success: false,
-                message: 'Code de vérification invalide'
-            });
-        }
-
-        // Vérification optionnelle du matricule
-        if (matricule && studentData.informations_personnelles.matricule !== matricule) {
-            return res.status(401).json({
-                success: false,
-                message: 'Matricule invalide'
-            });
-        }
-
-        res.json({
+        return res.json({
             success: true,
-            message: 'Certificat vérifié avec succès',
-            data: {
-                ...studentData,
-                date_verification: new Date().toISOString()
-            }
+            correspondance: true,
+            portee: PORTEE,
+            message: MENTION_CORRESPONDANCE,
+            data: reponsePubliqueMinimale(studentData, 'certificat_scolarite'),
+            date_verification: new Date().toISOString()
         });
 
     } catch (error) {
-        console.error('❌ Erreur vérification certificat:', error);
-        res.status(500).json({
+        // Journalisation filtrée : une erreur PostgreSQL porte `detail` et `where`,
+        // qui peuvent contenir des valeurs de colonnes. Voir journalSecurite.service.
+        journaliserErreur(ROUTE_VERIFY, error, req);
+        return res.status(500).json({
             success: false,
-            message: 'Erreur lors de la vérification du certificat',
-            error: process.env.NODE_ENV === 'development' ? error.message : undefined
+            message: 'Erreur lors de la vérification du certificat'
         });
     }
 });
