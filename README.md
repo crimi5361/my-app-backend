@@ -108,7 +108,7 @@ Il n'existe pas de commande de build (application Node.js exécutée directement
 ## F. Déploiement
 
 1. **Lancement local** : renseigner `.env.local`, puis `npm install && npm run dev`. Le serveur détecte automatiquement l'environnement (`NODE_ENV`) et charge le bon fichier `.env`.
-2. **Mise à jour de la base** : ce projet n'utilise **aucun outil de migration formel**. Les scripts SQL de migration (dossier local `migrations/`, non versionné — voir section suivante) doivent être appliqués **manuellement**, dans l'ordre numérique, sur chaque environnement (local puis production) avant de déployer le code qui en dépend.
+2. **Mise à jour de la base** : ce projet n'utilise **aucun outil de migration formel**. Les scripts SQL de migration (dossier local `migrations/`, non versionné — voir section suivante) doivent être appliqués **manuellement**, dans l'ordre numérique, sur chaque environnement (local puis production) avant de déployer le code qui en dépend. Exception : les scripts dont dépend du code versionné sont listés nominativement dans `.gitignore` et livrés avec lui (actuellement `migrations/sql_2/046_caisse_par_site.sql`, caisse principale par site).
 3. **Déploiement production** : le serveur charge `.env.production` (`NODE_ENV=production`) et bascule automatiquement sur la connexion Neon. Vérifier au préalable que toutes les migrations SQL en attente ont été appliquées sur la base de production.
 4. **Mise à jour** : `git pull`, `npm install` (si dépendances modifiées), application manuelle des migrations SQL nouvelles, redémarrage du process Node.
 

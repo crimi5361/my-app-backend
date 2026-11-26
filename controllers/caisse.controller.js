@@ -2,7 +2,7 @@ const db = require('../config/db.config');
 const { affecterClasse } = require('../services/classeGroupe.service');
 const { getEcoleScopeFromUser } = require('../services/ecoleScope.service');
 const { METHODES_VALIDES_NOUVEAU_PAIEMENT } = require('../services/methodesPaiement.service');
-const { getSessionOuverte } = require('../services/sessionCaisse.service');
+const { getSessionOuverte, getCaissePrincipaleSite } = require('../services/sessionCaisse.service');
 const { resoudrePositionFinanciere, PositionFinanciereError } = require('../services/scolariteResolution.service');
 const { appliquerPaiementValide, enregistrerPaiementEtRecu } = require('../services/paiementEcriture.service');
 const { getStatistiquesKit } = require('../services/kitStatistiques.service');
@@ -55,11 +55,18 @@ exports.ouvrirSession = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Solde d\'ouverture invalide.' });
     }
 
-    const caisseResult = await db.query('SELECT id FROM caisse WHERE site_id = $1', [req.user.departement_id]);
-    if (caisseResult.rows.length === 0) {
-      return res.status(404).json({ success: false, message: 'Aucune caisse configurée pour votre site.' });
+    // Caisse PRINCIPALE du site de l'agent (unique par site, migration sql_2/046) : une caisse
+    // secondaire éventuelle n'est jamais choisie par hasard.
+    const caissePrincipale = await getCaissePrincipaleSite(db, req.user.departement_id);
+    if (!caissePrincipale) {
+      // Configuration manquante — jamais contournée en créant une caisse à la volée.
+      return res.status(404).json({
+        success: false,
+        code: 'CAISSE_NON_CONFIGUREE',
+        message: "Aucune caisse n'est configurée pour votre site. Contactez l'administration.",
+      });
     }
-    const caisseId = caisseResult.rows[0].id;
+    const caisseId = caissePrincipale.id;
 
     const existante = await getSessionOuverte(db, req.user.id, req.user.departement_id);
     if (existante) {
@@ -112,7 +119,7 @@ exports.fermerSession = async (req, res) => {
 
     await client.query('COMMIT');
 
-    const rapport = await buildRapportSession(id);
+    const rapport = await buildRapportSession(id, req.user.departement_id);
     res.status(200).json({ success: true, message: 'Caisse fermée avec succès.', data: rapport });
   } catch (error) {
     await client.query('ROLLBACK');
@@ -128,14 +135,18 @@ exports.fermerSession = async (req, res) => {
 // académique, sorties (dépenses validées), détail ligne par ligne, écart et montant théorique
 // désormais calculés ici (plus seulement dans le template EJS), observations de fermeture.
 // Aucune règle de calcul existante n'est modifiée : uniquement des blocs supplémentaires.
-const buildRapportSession = async (sessionId) => {
+// `siteId` : la session doit appartenir à une caisse du site de l'agent. Une session d'un
+// autre site est traitée comme introuvable (null → 404) : un agent d'ABOBO ne lit jamais le
+// rapport financier d'une caisse de COCODY, même en connaissant son identifiant.
+const buildRapportSession = async (sessionId, siteId) => {
+  if (!siteId) throw new Error('Périmètre de site manquant.');
   const sessionResult = await db.query(
     `SELECT sc.*, c.libelle AS caisse_libelle, u.nom AS caissier_nom, u.code AS caissier_code
      FROM session_caisse sc
      JOIN caisse c ON c.id = sc.caisse_id
      JOIN utilisateur u ON u.id = sc.caissier_id
-     WHERE sc.id = $1`,
-    [sessionId]
+     WHERE sc.id = $1 AND c.site_id = $2`,
+    [sessionId, siteId]
   );
   if (sessionResult.rows.length === 0) return null;
   const session = sessionResult.rows[0];
@@ -237,7 +248,7 @@ const buildRapportSession = async (sessionId) => {
 // ─── GET rapport de clôture (réimpression) ──────────────────────────────────
 exports.getRapportSession = async (req, res) => {
   try {
-    const rapport = await buildRapportSession(req.params.id);
+    const rapport = await buildRapportSession(req.params.id, req.user.departement_id);
     if (!rapport) {
       return res.status(404).json({ success: false, message: 'Session introuvable.' });
     }
@@ -251,7 +262,7 @@ exports.getRapportSession = async (req, res) => {
 // ─── GET rapport de clôture — version imprimable (EJS) ──────────────────────
 exports.afficherRapportSession = async (req, res) => {
   try {
-    const rapport = await buildRapportSession(req.params.id);
+    const rapport = await buildRapportSession(req.params.id, req.user.departement_id);
     if (!rapport) {
       return res.status(404).send('Session de caisse introuvable.');
     }
@@ -980,8 +991,9 @@ exports.getDashboardStats = async (req, res) => {
     const siteId = req.user.departement_id;
     const caissierId = req.user.id;
 
-    const caisseResult = await db.query('SELECT id FROM caisse WHERE site_id = $1', [siteId]);
-    const caisseId = caisseResult.rows[0]?.id || null;
+    // Même caisse que celle où s'ouvrent les sessions (principale du site), et non la
+    // première ligne renvoyée quand le site compte plusieurs caisses.
+    const caisseId = (await getCaissePrincipaleSite(db, siteId))?.id ?? null;
 
     const sessionActive = await getSessionOuverte(db, caissierId, siteId);
 

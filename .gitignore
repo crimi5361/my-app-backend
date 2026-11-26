@@ -15,4 +15,11 @@ docs/
 documentation/
 analyse/
 notes/
-migrations/
+# Migrations : dossier toujours exclu, SAUF les scripts listés nominativement ci-dessous,
+# requis par le code versionné et donc déployés avec lui. Git ne peut ré-inclure un fichier
+# dont le dossier parent est exclu : d'où `migrations/*` puis la ré-ouverture de sql_2/.
+# Pour versionner un autre script : ajouter une ligne `!migrations/sql_2/<fichier>.sql`.
+migrations/*
+!migrations/sql_2/
+migrations/sql_2/*
+!migrations/sql_2/046_caisse_par_site.sql

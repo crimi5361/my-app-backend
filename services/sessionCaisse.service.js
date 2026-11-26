@@ -12,6 +12,18 @@ async function getSessionOuverte(dbClient, userId, siteId) {
   return result.rows[0] || null;
 }
 
+// Caisse PRINCIPALE d'un site : celle où s'ouvrent les sessions. Unique par construction
+// (index uq_caisse_principale_par_site, migration sql_2/046_caisse_par_site.sql) — jamais
+// « la première ligne trouvée » quand un site compte aussi des caisses secondaires. null si le
+// site n'a pas de caisse principale (configuration manquante : jamais créée à la volée).
+async function getCaissePrincipaleSite(dbClient, siteId) {
+  const result = await dbClient.query(
+    'SELECT id, code, libelle FROM caisse WHERE site_id = $1 AND principale',
+    [siteId]
+  );
+  return result.rows[0] || null;
+}
+
 // ✅ Chantier Dashboards financiers (2026-08-27, corrigé le même jour) : sessions OUVERTES pour
 // tout un SITE (Dashboard Fondateur, "Vue globale des caisses"), avec détail par session
 // (caissier, heure d'ouverture, encaissé aujourd'hui, nombre de transactions, et une ventilation
@@ -127,4 +139,4 @@ async function getSessionsOuvertesDetailSite(dbClient, siteId, ecoleId = null) {
   });
 }
 
-module.exports = { getSessionOuverte, getSessionsOuvertesDetailSite };
+module.exports = { getSessionOuverte, getSessionsOuvertesDetailSite, getCaissePrincipaleSite };
