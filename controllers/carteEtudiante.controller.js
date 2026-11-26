@@ -18,6 +18,9 @@ const {
   LOT_MAX,
 } = require('../config/carteEtudiante.config');
 const { getEcoleScopeFromUser } = require('../services/ecoleScope.service');
+// Cloisonnement par site (campus) : cumulatif avec celui par école, sur tous les
+// échelons — sans lui, un agent d'ABOBO listait et imprimait les étudiants de COCODY.
+const { getSiteFromUser } = require('./filieres.controller');
 
 const entierOuNull = (v) => {
   if (v === undefined || v === null || v === '') return null;
@@ -105,8 +108,10 @@ exports.getAnnees = async (req, res) => {
       `SELECT a.id, a.annee
          FROM anneeacademique a
         WHERE EXISTS (SELECT 1 FROM vue_position_academique e
-                       WHERE e.annee_academique_id = a.id AND e.standing = 'Inscrit')
-        ORDER BY a.annee DESC`
+                       WHERE e.annee_academique_id = a.id AND e.standing = 'Inscrit'
+                         AND e.site_id = $1)
+        ORDER BY a.annee DESC`,
+      [getSiteFromUser(req)]
     );
     res.json({ success: true, data: rows });
   } catch (error) {
@@ -127,9 +132,10 @@ exports.getEcoles = async (req, res) => {
          JOIN vue_position_academique e ON e.id_filiere = f.id AND e.standing = 'Inscrit'
         WHERE ($1::int IS NULL OR e.annee_academique_id = $1)
           AND ($2::int IS NULL OR ec.id = $2)
+          AND e.site_id = $3
         GROUP BY ec.id, ec.code, ec.nom
         ORDER BY ec.nom`,
-      [anneeId, scope]
+      [anneeId, scope, getSiteFromUser(req)]
     );
 
     // Le sigle imprimé accompagne chaque école : l'interface affiche « TEC » là
@@ -157,9 +163,10 @@ exports.getFilieres = async (req, res) => {
         WHERE ($1::int IS NULL OR e.annee_academique_id = $1)
           AND ($2::int IS NULL OR d.ecole_id = $2)
           AND ($3::int IS NULL OR d.ecole_id = $3)
+          AND e.site_id = $4
         GROUP BY f.id, f.nom, f.sigle
         ORDER BY f.nom`,
-      [anneeId, ecoleId, scope]
+      [anneeId, ecoleId, scope, getSiteFromUser(req)]
     );
     res.json({ success: true, data: rows });
   } catch (error) {
@@ -189,9 +196,10 @@ exports.getNiveaux = async (req, res) => {
           AND ($2::int IS NULL OR d.ecole_id = $2)
           AND ($3::int IS NULL OR e.id_filiere = $3)
           AND ($4::int IS NULL OR d.ecole_id = $4)
+          AND e.site_id = $5
         GROUP BY n.libelle
         ORDER BY n.libelle`,
-      [anneeId, ecoleId, filiereId, scope]
+      [anneeId, ecoleId, filiereId, scope, getSiteFromUser(req)]
     );
     res.json({ success: true, data: rows });
   } catch (error) {
@@ -226,9 +234,10 @@ exports.getGroupes = async (req, res) => {
           AND ($3::int IS NULL OR e.id_filiere = $3)
           AND ($4::int[] IS NULL OR e.niveau_id = ANY($4::int[]))
           AND ($5::int IS NULL OR d.ecole_id = $5)
+          AND e.site_id = $6
         GROUP BY g.id, g.nom, cl.nom
         ORDER BY g.nom`,
-      [anneeId, ecoleId, filiereId, niveauIds, scope]
+      [anneeId, ecoleId, filiereId, niveauIds, scope, getSiteFromUser(req)]
     );
 
     // Les noms de groupe reprennent intégralement celui de la classe
@@ -264,6 +273,7 @@ exports.getEtudiants = async (req, res) => {
         filiereId: entierOuNull(req.query.filiere_id),
         niveauIds: niveauxDemandes(req.query),
         groupeId: entierOuNull(req.query.groupe_id),
+        siteId: getSiteFromUser(req),
         ecoleScope: getEcoleScopeFromUser(req),
       })
     ).map(service.construireCarte);
@@ -316,6 +326,7 @@ exports.postLot = async (req, res) => {
       filiereId: entierOuNull(req.body?.filiere_id),
       niveauIds: niveauxDemandes(req.body || {}),
       groupeId: entierOuNull(req.body?.groupe_id),
+      siteId: getSiteFromUser(req),
       ecoleScope: getEcoleScopeFromUser(req),
       etudiantIds,
     });
@@ -353,16 +364,20 @@ exports.postLot = async (req, res) => {
   }
 };
 
-// Carte d'un étudiant désigné. La route pose `proprietaireDossier('id')` : un
-// étudiant connecté ne peut viser que son propre identifiant, le personnel n'est
-// pas filtré.
+// Carte d'un étudiant désigné. La route n'admet qu'un étudiant sur son propre
+// identifiant, ou le rôle admin. Le personnel reste borné à son périmètre (site +
+// école) : un étudiant hors périmètre répond 404, comme un identifiant inconnu.
 exports.getCarteEtudiant = async (req, res) => {
   try {
     const etudiantId = entierOuNull(req.params.id);
     if (!etudiantId) {
       return res.status(400).json({ success: false, message: 'Identifiant invalide.' });
     }
-    const carte = await service.obtenirCarte(etudiantId, entierOuNull(req.query.annee_id));
+    const estEtudiant = req.user?.userType === 'etudiant' || req.user?.role === 'etudiant';
+    const perimetre = estEtudiant
+      ? null
+      : { siteId: getSiteFromUser(req), ecoleScope: getEcoleScopeFromUser(req) };
+    const carte = await service.obtenirCarte(etudiantId, entierOuNull(req.query.annee_id), perimetre);
     if (!carte) {
       return res.status(404).json({ success: false, message: 'Aucune carte pour cet étudiant.' });
     }

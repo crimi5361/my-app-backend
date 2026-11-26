@@ -252,8 +252,9 @@ const SELECTION = `
   LEFT JOIN classe cl       ON cl.id = g.classe_id
 `;
 
-// Population filtrée. `ecoleScope` applique le cloisonnement de l'agent connecté
-// (null = vue globale) ; il est cumulatif avec le filtre d'école demandé.
+// Population filtrée. `siteId` et `ecoleScope` appliquent le cloisonnement de
+// l'agent connecté (site obligatoire ; école null = vue globale) ; ils sont
+// cumulatifs avec le filtre d'école demandé (docs/architecture-permissions-ecole.md).
 // `niveauIds` est une LISTE et non un identifiant unique : un même libellé de
 // niveau (« BTS 1 ») existe sous plusieurs `niveau.id`, un par filière. Filtrer
 // sur un seul identifiant ne remontait qu'une partie des étudiants dès lors
@@ -264,9 +265,13 @@ async function listerPopulation({
   filiereId = null,
   niveauIds = null,
   groupeId = null,
+  siteId,
   ecoleScope = null,
   etudiantIds = null,
 }) {
+  // Garde-fou : sans site, la requête porterait sur tous les campus.
+  if (!siteId) throw new Error('Périmètre de site manquant.');
+
   const conditions = ["e.standing = 'Inscrit'", 'e.annee_academique_id = $1'];
   const valeurs = [anneeAcademiqueId];
 
@@ -274,6 +279,8 @@ async function listerPopulation({
     valeurs.push(valeur);
     conditions.push(condition.replace('$n', '$' + valeurs.length));
   };
+
+  ajouter('e.site_id = $n', siteId);
 
   if (ecoleId !== null) ajouter('ec.id = $n', ecoleId);
   if (filiereId !== null) ajouter('e.id_filiere = $n', filiereId);
@@ -294,15 +301,27 @@ async function listerPopulation({
 
 // Une carte précise. `anneeAcademiqueId` à null prend l'inscription courante de
 // l'étudiant — c'est le cas de l'espace étudiant, qui ne choisit pas d'année.
-async function obtenirCarte(etudiantId, anneeAcademiqueId = null) {
+// `perimetre` ({ siteId, ecoleScope }) restreint la consultation par le personnel ;
+// il est omis pour l'étudiant (sa propre carte) et la vérification publique.
+async function obtenirCarte(etudiantId, anneeAcademiqueId = null, perimetre = null) {
   const conditions = ['e.id = $1'];
   const valeurs = [etudiantId];
 
   if (anneeAcademiqueId !== null) {
     valeurs.push(anneeAcademiqueId);
-    conditions.push('e.annee_academique_id = $2');
+    conditions.push('e.annee_academique_id = $' + valeurs.length);
   } else {
     conditions.push('e.position_historique = false');
+  }
+
+  if (perimetre) {
+    if (!perimetre.siteId) throw new Error('Périmètre de site manquant.');
+    valeurs.push(perimetre.siteId);
+    conditions.push('e.site_id = $' + valeurs.length);
+    if (perimetre.ecoleScope !== null && perimetre.ecoleScope !== undefined) {
+      valeurs.push(perimetre.ecoleScope);
+      conditions.push('ec.id = $' + valeurs.length);
+    }
   }
 
   const { rows } = await db.query(

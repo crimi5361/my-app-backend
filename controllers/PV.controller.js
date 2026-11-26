@@ -1,4 +1,6 @@
 const db = require('../config/db.config');
+const { getEcoleScopeFromUser } = require('../services/ecoleScope.service');
+const { getSiteFromUser } = require('./filieres.controller');
 
 // ============ CONFIGURATION REPÊCHAGE CRÉDITS ============
 const REPECHAGE_CREDITS_CONFIG = {
@@ -2756,8 +2758,40 @@ const traiterUnGroupe = async (groupeId, groupeData, typeTraitement, semestreId 
     }
 };
 
+// ─── Périmètre organisationnel des statistiques de résultats ────────────────────────────────
+// Mêmes axes que les autres statistiques (StatsInscriptions, effectifs) — voir
+// docs/architecture-permissions-ecole.md :
+//   - site de l'agent (obligatoire, getSiteFromUser) ;
+//   - école de l'agent (getEcoleScopeFromUser, NULL = vue globale) ;
+//   - école/département choisi à l'écran (`ecoleId`, facultatif).
+// Les trois se CUMULENT : une école demandée hors du périmètre de l'agent ne renvoie rien, elle
+// n'élargit jamais ce périmètre. Le filtre porte sur la population d'étudiants elle-même :
+// traiterUnGroupe ne calcule que les étudiants qu'on lui transmet, donc indicateurs, top 3,
+// graphiques, tableau et récapitulatif héritent tous du même cloisonnement.
+const perimetreStatsResultats = (req) => {
+    const ecoleDemandee = Number.parseInt(req.query.ecoleId, 10);
+    return {
+        siteId: getSiteFromUser(req),
+        ecoleScope: getEcoleScopeFromUser(req),
+        ecoleDemandee: Number.isInteger(ecoleDemandee) ? ecoleDemandee : null,
+    };
+};
+
+// Ajoute les conditions de périmètre à une requête étudiants ; `params` est complété en place.
+const conditionsPerimetre = (perimetre, colPrefix, params) => {
+    params.push(perimetre.siteId);
+    let sql = ` AND ${colPrefix}site_id = $${params.length}`;
+    for (const ecoleId of [perimetre.ecoleScope, perimetre.ecoleDemandee]) {
+        if (ecoleId === null) continue;
+        params.push(ecoleId);
+        sql += ` AND ${colPrefix}id_filiere IN (SELECT fx.id FROM filiere fx JOIN departement dx ON dx.id = fx.departement_id WHERE dx.ecole_id = $${params.length})`;
+    }
+    return sql;
+};
+
 /**
- * Récupère les statistiques globales des résultats par filière et niveau
+ * Récupère les statistiques des résultats par filière et niveau, dans le périmètre
+ * (site + école) de l'agent connecté et de l'école éventuellement choisie.
  * ✅ OPTIMISÉ : Batch + Parallélisation par groupe + Filtre semestre
  * ✅ traiterUnGroupe résout désormais la maquette par combo filière/niveau réel
  * ✅ determinerDecisionFonction exige désormais moyenne >= 10 pour DÉROGÉ
@@ -2765,7 +2799,8 @@ const traiterUnGroupe = async (groupeId, groupeData, typeTraitement, semestreId 
 exports.getStatsResultats = async (req, res) => {
     try {
         const { filiereId, niveauId, anneeAcademiqueId, semestreId } = req.query;
-        console.log(`📊 Statistiques résultats - filiereId: ${filiereId}, niveauId: ${niveauId}, annee: ${anneeAcademiqueId}, semestre: ${semestreId || 'annuel'}`);
+        const perimetre = perimetreStatsResultats(req);
+        console.log(`📊 Statistiques résultats - site: ${perimetre.siteId}, école: ${perimetre.ecoleDemandee ?? '-'} (portée ${perimetre.ecoleScope ?? 'globale'}), filiereId: ${filiereId}, niveauId: ${niveauId}, annee: ${anneeAcademiqueId}, semestre: ${semestreId || 'annuel'}`);
 
         const params = [];
         let query;
@@ -2790,7 +2825,7 @@ exports.getStatsResultats = async (req, res) => {
                            g.nom as groupe_nom,
                            COALESCE(n.libelle, '') as niveau_libelle_etudiant,
                            e.statut_paiement as statut_etudiant,
-                           e.curcus_id
+                           e.curcus_id, e.site_id
                     FROM vue_position_academique e
                     LEFT JOIN filiere f ON f.id = e.id_filiere
                     LEFT JOIN typefiliere tf ON tf.id = f.type_filiere_id
@@ -2828,6 +2863,9 @@ exports.getStatsResultats = async (req, res) => {
 
         const colPrefix = anneeAcademiqueId ? '' : 'e.';
 
+        query += conditionsPerimetre(perimetre, colPrefix, params);
+        paramIndex = params.length + 1;
+
         if (filiereId) {
             query += ` AND ${colPrefix}id_filiere = $${paramIndex}`;
             params.push(filiereId);
@@ -2842,7 +2880,40 @@ exports.getStatsResultats = async (req, res) => {
 
         query += ` ORDER BY ${colPrefix}nom, ${colPrefix}prenoms`;
 
-        const result = await db.query(query, params);
+        // Listes des filtres, cloisonnées comme la population : un agent restreint ne voit ni les
+        // filières, ni les niveaux, ni les écoles d'un autre périmètre. `ecoles` alimente le
+        // sélecteur École / Département (toutes les écoles du périmètre, pas seulement la choisie).
+        // ✅ Fix bug année→filière→niveau (2026-08-17) : niveaux restreints à l'année choisie.
+        const filieresQuery = `
+            SELECT f.id, f.nom, f.sigle, f.type_filiere_id, d.ecole_id
+            FROM filiere f
+            LEFT JOIN departement d ON d.id = f.departement_id
+            WHERE ($1::int IS NULL OR d.ecole_id = $1)
+              AND ($2::int IS NULL OR d.ecole_id = $2)
+            ORDER BY f.nom`;
+        const niveauxQuery = `
+            SELECT n.id, n.libelle, n.filiere_id, n.prix_formation
+            FROM niveau n
+            LEFT JOIN filiere f ON f.id = n.filiere_id
+            LEFT JOIN departement d ON d.id = f.departement_id
+            WHERE n.site_id = $1
+              AND ($2::int IS NULL OR n.anneeacademique_id = $2)
+              AND ($3::int IS NULL OR d.ecole_id = $3)
+              AND ($4::int IS NULL OR d.ecole_id = $4)
+            ORDER BY n.libelle`;
+        const ecolesQuery = `
+            SELECT id, code, nom FROM ecole
+            WHERE statut = 'actif' AND ($1::int IS NULL OR id = $1)
+            ORDER BY nom`;
+        const anneeQuery = `SELECT id, annee FROM anneeacademique ORDER BY annee DESC`;
+
+        const [result, filieresResult, niveauxResult, ecolesResult, anneeResult] = await Promise.all([
+            db.query(query, params),
+            db.query(filieresQuery, [perimetre.ecoleScope, perimetre.ecoleDemandee]),
+            db.query(niveauxQuery, [perimetre.siteId, anneeAcademiqueId || null, perimetre.ecoleScope, perimetre.ecoleDemandee]),
+            db.query(ecolesQuery, [perimetre.ecoleScope]),
+            db.query(anneeQuery)
+        ]);
         const etudiants = result.rows;
 
         if (etudiants.length === 0) {
@@ -2859,30 +2930,14 @@ exports.getStatsResultats = async (req, res) => {
                 },
                 top3: [],
                 etudiants: [],
-                filieres: [],
-                niveaux: [],
-                annees: [],
+                // Listes conservées même sans résultat : l'agent doit pouvoir changer d'école.
+                filieres: filieresResult.rows,
+                niveaux: niveauxResult.rows,
+                ecoles: ecolesResult.rows,
+                annees: anneeResult.rows,
                 date_generation: new Date().toISOString()
             });
         }
-
-        // Récupérer les filières, niveaux et années pour les filtres
-        // ✅ Fix bug année→filière→niveau (2026-08-17) : `niveau` a une colonne `anneeacademique_id`
-        // — cette requête ne la filtrait pas du tout et ramenait donc les niveaux de TOUTES les
-        // années pour toutes les filières, faisant apparaître dans le filtre "Niveau" des niveaux
-        // appartenant en réalité à la configuration d'une autre année académique. Filtrée ici
-        // uniquement quand une année est sélectionnée (comportement inchangé sinon).
-        const filieresQuery = `SELECT id, nom, sigle, type_filiere_id FROM filiere ORDER BY nom`;
-        const niveauxQuery = anneeAcademiqueId
-            ? `SELECT id, libelle, filiere_id, prix_formation FROM niveau WHERE anneeacademique_id = $1 ORDER BY libelle`
-            : `SELECT id, libelle, filiere_id, prix_formation FROM niveau ORDER BY libelle`;
-        const anneeQuery = `SELECT id, annee FROM anneeacademique ORDER BY annee DESC`;
-
-        const [filieresResult, niveauxResult, anneeResult] = await Promise.all([
-            db.query(filieresQuery),
-            db.query(niveauxQuery, anneeAcademiqueId ? [anneeAcademiqueId] : []),
-            db.query(anneeQuery)
-        ]);
 
         // ✅ Grouper par groupe pour optimiser les calculs
         const groupesMap = new Map();
@@ -2983,6 +3038,7 @@ exports.getStatsResultats = async (req, res) => {
             })),
             filieres: filieresResult.rows,
             niveaux: niveauxResult.rows,
+            ecoles: ecolesResult.rows,
             annees: anneeResult.rows,
             date_generation: new Date().toISOString()
         });
@@ -3006,7 +3062,10 @@ exports.getStatsResultats = async (req, res) => {
 exports.getRecapFiliereNiveau = async (req, res) => {
     try {
         const { filiereId, niveauId, anneeAcademiqueId, semestreId } = req.query;
-        console.log(`📋 Récap Filière/Niveau - filiereId: ${filiereId}, niveauId: ${niveauId}, annee: ${anneeAcademiqueId}, semestre: ${semestreId || 'annuel'}`);
+        // Même périmètre que getStatsResultats : le récapitulatif exporté ne doit jamais contenir
+        // plus que ce que l'écran affiche.
+        const perimetre = perimetreStatsResultats(req);
+        console.log(`📋 Récap Filière/Niveau - site: ${perimetre.siteId}, école: ${perimetre.ecoleDemandee ?? '-'} (portée ${perimetre.ecoleScope ?? 'globale'}), filiereId: ${filiereId}, niveauId: ${niveauId}, annee: ${anneeAcademiqueId}, semestre: ${semestreId || 'annuel'}`);
 
         const params = [];
         let query;
@@ -3026,7 +3085,7 @@ exports.getRecapFiliereNiveau = async (req, res) => {
                            g.nom as groupe_nom,
                            COALESCE(n.libelle, '') as niveau_libelle_etudiant,
                            tf.libelle as type_filiere,
-                           e.curcus_id
+                           e.curcus_id, e.site_id
                     FROM vue_position_academique e
                     LEFT JOIN filiere f ON f.id = e.id_filiere
                     LEFT JOIN typefiliere tf ON tf.id = f.type_filiere_id
@@ -3060,6 +3119,9 @@ exports.getRecapFiliereNiveau = async (req, res) => {
         }
 
         const colPrefix = anneeAcademiqueId ? '' : 'e.';
+
+        query += conditionsPerimetre(perimetre, colPrefix, params);
+        paramIndex = params.length + 1;
 
         if (filiereId) {
             query += ` AND ${colPrefix}id_filiere = $${paramIndex}`;
