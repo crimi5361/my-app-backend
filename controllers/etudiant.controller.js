@@ -1130,6 +1130,7 @@ exports.exportComptesEtudiants = async (req, res) => {
         e.date_inscription_annee,
         e.sexe,
         e.email,
+        e.etablissement_origine,
 
         f.nom AS filiere,
         n.libelle AS niveau,
