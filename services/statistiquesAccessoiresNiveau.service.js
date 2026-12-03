@@ -24,7 +24,11 @@
 // n'a pas de notion de filière), (2) inscrits par niveau_libelle (requête canonique), (3)
 // récupérateurs par niveau_libelle × accessoire (une seule agrégation sur ligne_distribution) —
 // assemblées (pivot) en mémoire.
-const { construireFiltresEtudiant } = require('./distributionSuivi.service');
+// Exemption des cours du soir (2026-12-03) : même définition que le suivi (conditionExempte).
+// Par niveau : `exemptes` à part, `concernes` = inscrits − exemptés, et chaque compteur
+// d'accessoire ne porte que sur les concernés — l'écran calcule « n'ont pas reçu » comme
+// concernés − récupérateurs, sans jamais compter un étudiant du soir comme « à servir ».
+const { construireFiltresEtudiant, conditionExempte } = require('./distributionSuivi.service');
 
 async function getStatistiquesAccessoiresParNiveau(client, {
   siteId, ecoleId, anneeAcademiqueId, filiereId = null, niveauId = null,
@@ -60,7 +64,16 @@ async function getStatistiquesAccessoiresParNiveau(client, {
   const paramsInscrits = [anneeAcademiqueId, siteId];
   const whereInscrits = construireFiltresEtudiant({ siteId, ecoleId, filiereId, niveauId, groupeId: null, search: null }, paramsInscrits);
   const inscritsResult = await client.query(`
-    SELECT n.libelle AS niveau, COUNT(*) AS inscrits
+    SELECT n.libelle AS niveau,
+           COUNT(*) AS inscrits,
+           COUNT(*) FILTER (WHERE ${conditionExempte('e')}) AS exemptes,
+           -- Concernés n'ayant reçu AUCUN accessoire gratuit cette année (tous articles confondus).
+           COUNT(*) FILTER (
+             WHERE NOT ${conditionExempte('e')}
+               AND NOT EXISTS (SELECT 1 FROM ligne_distribution ldx
+                               WHERE ldx.etudiant_id = e.id AND ldx.annee_academique_id = $1
+                                 AND ldx.est_supplementaire = false)
+           ) AS sans_aucun_accessoire
     FROM vue_position_academique e JOIN niveau n ON n.id = e.niveau_id
     WHERE ${whereInscrits.join(' AND ')}
     GROUP BY n.libelle
@@ -79,6 +92,7 @@ async function getStatistiquesAccessoiresParNiveau(client, {
     JOIN niveau n ON n.id = e.niveau_id
     WHERE ld.annee_academique_id = $1 AND ld.est_supplementaire = false
       AND ${whereRecus.join(' AND ')}
+      AND NOT ${conditionExempte('e')}
     GROUP BY n.libelle, ld.accessoire_id
   `, paramsRecus);
 
@@ -95,9 +109,15 @@ async function getStatistiquesAccessoiresParNiveau(client, {
         ? (recusParCle.get(`${row.niveau}-${acc.id}`) ?? 0)
         : null;
     }
+    const inscrits = parseInt(row.inscrits, 10);
+    const exemptes = parseInt(row.exemptes, 10);
     return {
       niveau: row.niveau,
-      inscrits: parseInt(row.inscrits, 10),
+      inscrits,
+      exemptes,
+      concernes: inscrits - exemptes,
+      // null si aucun accessoire n'est prévu pour ce niveau (« pas prévu » ≠ « 0 à servir »).
+      sans_aucun_accessoire: accessoiresDus.size > 0 ? parseInt(row.sans_aucun_accessoire, 10) : null,
       accessoires: accessoiresCell,
     };
   });
@@ -131,6 +151,7 @@ async function getNonRecuperateurs(client, {
     LEFT JOIN groupe g ON g.id = e.groupe_id
     WHERE ${whereEtudiant.join(' AND ')}
       AND n.libelle = $${niveauIdx}
+      AND NOT ${conditionExempte('e')}
       AND NOT EXISTS (
         SELECT 1 FROM ligne_distribution ld
         WHERE ld.etudiant_id = e.id AND ld.accessoire_id = $${accessoireIdx}

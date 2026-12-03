@@ -13,7 +13,12 @@
 // dashboards de l'Étape 2.
 const db = require('../config/db.config');
 const { getEcoleScopeFromUser } = require('../services/ecoleScope.service');
-const { getEmplacementStockPourSite, getSoldesStockParEmplacement, getEtudiantsServis } = require('../services/stockMoyensGeneraux.service');
+const { getEmplacementStockPourSite, getSoldesStockParEmplacement } = require('../services/stockMoyensGeneraux.service');
+// Couverture de distribution (2026-12-03) : mêmes compteurs que la page « Suivi des
+// distributions ». « Restant à servir » = ses « Non récupérés » (auparavant : inscrits − étudiants
+// ayant un reçu de remise, ce qui comptait comme servi un reçu sans accessoire gratuit et créait
+// l'écart entre les deux écrans). Les cours du soir sont exemptés et comptés à part.
+const { getCompteursDistribution } = require('../services/distributionSuivi.service');
 
 exports.getDashboardMoyensGeneraux = async (req, res) => {
   try {
@@ -43,7 +48,7 @@ exports.getDashboardMoyensGeneraux = async (req, res) => {
       parEcoleResult,
       parFiliereResult,
       parNiveauResult,
-      etudiantsServis,
+      compteursDistribution,
       repartitionAccessoiresResult,
       mouvementsRecentsResult,
       etatStock,
@@ -75,9 +80,9 @@ exports.getDashboardMoyensGeneraux = async (req, res) => {
         GROUP BY n.libelle ORDER BY total DESC
       `, etudiantParams),
 
-      // Partagée avec le Dashboard Fondateur (sous-phase 12) — une seule définition dans
-      // stockMoyensGeneraux.service.js, jamais dupliquée.
-      getEtudiantsServis(db, { anneeAcademiqueId, emplacementStockId, ecoleId }),
+      // Partagée avec le Dashboard Fondateur et la page « Suivi des distributions » — une seule
+      // définition dans distributionSuivi.service.js, jamais dupliquée.
+      getCompteursDistribution(db, { siteId, ecoleId, anneeAcademiqueId: parseInt(anneeAcademiqueId, 10) }),
 
       db.query(`
         SELECT a.nom AS accessoire, COALESCE(SUM(ld.quantite), 0) AS total
@@ -101,8 +106,6 @@ exports.getDashboardMoyensGeneraux = async (req, res) => {
     ]);
 
     const totalInscrits = parseInt(etudiantsResult.rows[0].total, 10);
-    const etudiantsRestants = Math.max(totalInscrits - etudiantsServis, 0);
-    const tauxCouverture = totalInscrits > 0 ? Math.round((etudiantsServis / totalInscrits) * 100) : 0;
 
     res.status(200).json({
       success: true,
@@ -114,9 +117,12 @@ exports.getDashboardMoyensGeneraux = async (req, res) => {
           par_niveau: parNiveauResult.rows.map((r) => ({ niveau: r.niveau, total: parseInt(r.total, 10) })),
         },
         distribution: {
-          etudiants_servis: etudiantsServis,
-          etudiants_restants: etudiantsRestants,
-          taux_couverture: tauxCouverture,
+          etudiants_servis: compteursDistribution.servis,
+          etudiants_restants: compteursDistribution.non_recupere,
+          etudiants_partiels: compteursDistribution.partiel,
+          etudiants_exemptes: compteursDistribution.exemptes,
+          etudiants_aucun_prevu: compteursDistribution.aucun_prevu,
+          taux_couverture: compteursDistribution.taux_couverture,
           repartition_par_accessoire: repartitionAccessoiresResult.rows.map((r) => ({ accessoire: r.accessoire, total: parseInt(r.total, 10) })),
         },
         stock: {

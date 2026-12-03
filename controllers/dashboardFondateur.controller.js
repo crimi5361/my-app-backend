@@ -30,8 +30,11 @@
 const db = require('../config/db.config');
 const { getEcoleScopeFromUser } = require('../services/ecoleScope.service');
 const {
-  getEmplacementStockPourSite, getSoldesStockParEmplacement, getEtudiantsServis, getEvolutionDistributionsMensuelle,
+  getEmplacementStockPourSite, getSoldesStockParEmplacement, getEvolutionDistributionsMensuelle,
 } = require('../services/stockMoyensGeneraux.service');
+// Couverture de distribution (2026-12-03) : mêmes compteurs que le Dashboard Moyens Généraux et la
+// page « Suivi des distributions » (cours du soir exemptés, comptés à part).
+const { getCompteursDistribution } = require('../services/distributionSuivi.service');
 const { getDossiersEnAttenteParOrigine } = require('../services/dossiersEnAttente.service');
 const {
   getTotalInscrits, getInscriptionsValidees, getInscriptionsValideesPeriodes,
@@ -78,7 +81,7 @@ exports.getDashboardFondateur = async (req, res) => {
       pecResult,
       caissesResult,
       sessionsOuvertesDetail,
-      moyensGenerauxEtudiantsServis,
+      moyensGenerauxCompteurs,
       moyensGenerauxEtatStock,
       moyensGenerauxEvolution,
       dossiersEnAttente,
@@ -186,7 +189,7 @@ exports.getDashboardFondateur = async (req, res) => {
 
       // Bloc Moyens Généraux (sous-phase 12) — fonctions de service partagées avec le Dashboard
       // Moyens Généraux, aucune requête réécrite ici.
-      getEtudiantsServis(db, { anneeAcademiqueId, emplacementStockId, ecoleId }),
+      getCompteursDistribution(db, { siteId, ecoleId, anneeAcademiqueId: parseInt(anneeAcademiqueId, 10) }),
       getSoldesStockParEmplacement(db, emplacementStockId),
       getEvolutionDistributionsMensuelle(db, { anneeAcademiqueId, emplacementStockId, ecoleId }),
 
@@ -243,8 +246,7 @@ exports.getDashboardFondateur = async (req, res) => {
         // Moyens Généraux (sous-phase 12) — indicateurs de pilotage uniquement, aucune action de
         // gestion : cohérent avec la philosophie du reste de ce dashboard.
         moyensGeneraux: (() => {
-          const etudiantsRestants = Math.max(totalInscrits - moyensGenerauxEtudiantsServis, 0);
-          const tauxCouverture = totalInscrits > 0 ? Math.round((moyensGenerauxEtudiantsServis / totalInscrits) * 100) : 0;
+          const compteurs = moyensGenerauxCompteurs;
 
           const nbReferences = moyensGenerauxEtatStock.length;
           const nbRupture = moyensGenerauxEtatStock.filter((a) => a.statut === 'rupture').length;
@@ -261,9 +263,12 @@ exports.getDashboardFondateur = async (req, res) => {
           return {
             distribution: {
               total_inscrits: totalInscrits,
-              etudiants_servis: moyensGenerauxEtudiantsServis,
-              etudiants_restants: etudiantsRestants,
-              taux_couverture: tauxCouverture,
+              etudiants_servis: compteurs.servis,
+              etudiants_restants: compteurs.non_recupere,
+              etudiants_partiels: compteurs.partiel,
+              etudiants_exemptes: compteurs.exemptes,
+              etudiants_aucun_prevu: compteurs.aucun_prevu,
+              taux_couverture: compteurs.taux_couverture,
             },
             stock: {
               nb_references: nbReferences,

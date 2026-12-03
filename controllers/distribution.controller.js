@@ -17,7 +17,11 @@
 const db = require('../config/db.config');
 const { getEcoleScopeFromUser } = require('../services/ecoleScope.service');
 const { enregistrerMouvementStock, getEmplacementStockPourSite, getSoldeStock } = require('../services/stockMoyensGeneraux.service');
-const { getSuiviDistributions } = require('../services/distributionSuivi.service');
+const { getSuiviDistributions, conditionExempte } = require('../services/distributionSuivi.service');
+
+// Cours du soir (2026-12-03) : aucun accessoire gratuit. Message unique, renvoyé par la fiche et
+// par le refus d'enregistrement.
+const MOTIF_EXEMPTION = 'Étudiant en cours du soir (parcours Professionnel soir) : exempté de la dotation d\'accessoires.';
 const { getStatistiquesAccessoiresParNiveau, getNonRecuperateurs } = require('../services/statistiquesAccessoiresNiveau.service');
 
 // Chantier Moyens Généraux, Phase 2C (2026-08-19) : la distribution gratuite standard ne laisse
@@ -214,6 +218,7 @@ exports.getFicheEtudiant = async (req, res) => {
     const etudiantResult = await db.query(
       `SELECT e.id, e.nom, e.prenoms, e.matricule, e.matricule_iipea, e.sexe, e.photo_url,
          e.standing, e.statut_scolaire, e.annee_academique_id,
+         ${conditionExempte('e')} AS exempte,
          aa.annee AS annee_academique,
          f.nom AS filiere, n.libelle AS niveau, c.nom AS classe,
          ec.nom AS ecole, dep.nom AS departement
@@ -237,6 +242,14 @@ exports.getFicheEtudiant = async (req, res) => {
     // (une seule remise possible par étudiant/année, tout ou rien) par la liste des accessoires
     // réellement éligibles pour ce niveau/cette année, chacun avec son propre état — un étudiant
     // peut désormais avoir certains articles déjà remis et d'autres encore à distribuer.
+    // Cours du soir : aucune dotation — liste vide et motif explicite pour l'écran.
+    if (etudiant.exempte) {
+      return res.status(200).json({
+        success: true,
+        data: { ...etudiant, accessoires_eligibles: [], motif_exemption: MOTIF_EXEMPTION },
+      });
+    }
+
     const emplacementStockId = await getEmplacementStockPourSite(db, siteId);
     const accessoiresEligibles = await getAccessoiresEligibles(db, {
       etudiantId: etudiant.id,
@@ -662,6 +675,7 @@ exports.creerDistribution = async (req, res) => {
     // impossible de contourner le filtre de recherche par un appel direct à cette route.
     const etudiantResult = await client.query(
       `SELECT e.id, e.annee_academique_id,
+         ${conditionExempte('e')} AS exempte,
          ec.nom AS ecole_nom, f.nom AS filiere_nom, n.libelle AS niveau_nom, c.nom AS classe_nom
        FROM etudiant e
        JOIN filiere f ON f.id = e.id_filiere
@@ -678,6 +692,11 @@ exports.creerDistribution = async (req, res) => {
       return res.status(404).json({ success: false, message: "Étudiant introuvable ou non inscrit pour cette année académique." });
     }
     const { ecole_nom: ecoleNom, filiere_nom: filiereNom, niveau_nom: niveauNom, classe_nom: classeNom } = etudiantResult.rows[0];
+    // Refus côté serveur, indépendant de l'écran : aucune remise gratuite pour un cours du soir.
+    if (etudiantResult.rows[0].exempte) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ success: false, code: 'ETUDIANT_EXEMPTE', message: MOTIF_EXEMPTION });
+    }
     const anneeAcademiqueId = anneeAcademiqueIdBody;
 
     const emplacementStockId = await getEmplacementStockPourSite(client, siteId);

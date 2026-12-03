@@ -20,6 +20,19 @@
 // étudiant sont chacun calculés en UNE agrégation (CTE), jamais recalculés par étudiant en boucle,
 // puis jointes par niveau_libelle / etudiant_id — aucun produit cartésien avec les étudiants.
 
+// ─── Exemption des cours du soir (décision Moyens Généraux, 2026-12-03) ─────────────────────────
+// Les étudiants du parcours « Professionnel soir » ne reçoivent AUCUN accessoire. Ils sont
+// comptés à part (EXEMPTE) : jamais « non récupérés », jamais « restant à servir », jamais
+// éligibles à une remise. UNE seule définition, réutilisée par le suivi, les statistiques par
+// niveau, les deux dashboards et l'écran de remise. `alias` = alias SQL de la ligne étudiant
+// (vue_position_academique ou etudiant), qui porte curcus_id. Comparaison insensible à la casse
+// et aux espaces (« Professionnel soir » en base).
+const PARCOURS_EXEMPTES = ['professionnel soir'];
+function conditionExempte(alias = 'e') {
+  const liste = PARCOURS_EXEMPTES.map((p) => `'${p}'`).join(', ');
+  return `EXISTS (SELECT 1 FROM curcus cx WHERE cx.id = ${alias}.curcus_id AND lower(btrim(cx.type_parcours)) IN (${liste}))`;
+}
+
 function construireFiltresEtudiant({ siteId, ecoleId, filiereId, niveauId, groupeId, search }, params) {
   const clauses = [
     'e.annee_academique_id = $1',
@@ -60,11 +73,14 @@ function construireFiltresEtudiant({ siteId, ecoleId, filiereId, niveauId, group
 // accessoires_dus/accessoires_recus/statut_distribution, qui restent cumulatifs sur toute l'année
 // (répondre à "en est-il à jour aujourd'hui" et "qui a été servi aujourd'hui" sont deux questions
 // distinctes, jamais mélangées dans un seul chiffre).
-async function getSuiviDistributions(client, {
+// Construit le CTE `base` (1 ligne par étudiant inscrit, avec son statut de distribution) et ses
+// paramètres. Partagé par la liste paginée (getSuiviDistributions) et les compteurs par statut
+// (getCompteursDistribution) : la page Distribution et les dashboards comptent donc EXACTEMENT
+// les mêmes étudiants, avec la même définition de chaque statut.
+function construireBaseSuivi({
   siteId, ecoleId, anneeAcademiqueId,
-  dateDebut = null, dateFin = null, statut = null,
+  dateDebut = null, dateFin = null,
   filiereId = null, niveauId = null, groupeId = null, search = null,
-  page = 1, limit = 20,
 }) {
   const params = [anneeAcademiqueId, siteId];
   const whereEtudiant = construireFiltresEtudiant({ siteId, ecoleId, filiereId, niveauId, groupeId, search }, params);
@@ -123,6 +139,9 @@ async function getSuiviDistributions(client, {
         COALESCE(ra.recus, 0) AS accessoires_recus,
         dd.date_remise, dd.agent_nom AS agent_remise,
         CASE
+          -- Exemption en premier : un étudiant du soir est EXEMPTE même s'il a reçu un accessoire
+          -- avant la décision (à récupérer, voir le suivi des polos), jamais « non récupéré ».
+          WHEN ${conditionExempte('e')} THEN 'EXEMPTE'
           WHEN COALESCE(da.dus, 0) = 0 THEN 'AUCUN_ACCESSOIRE_PREVU'
           WHEN COALESCE(ra.recus, 0) = 0 THEN 'NON_RECUPERE'
           WHEN ra.recus < da.dus THEN 'PARTIELLEMENT_RECUPERE'
@@ -138,6 +157,18 @@ async function getSuiviDistributions(client, {
       WHERE ${whereEtudiant.join(' AND ')} ${dateFilterClause}
     )
   `;
+  return { baseCTE, params };
+}
+
+async function getSuiviDistributions(client, {
+  siteId, ecoleId, anneeAcademiqueId,
+  dateDebut = null, dateFin = null, statut = null,
+  filiereId = null, niveauId = null, groupeId = null, search = null,
+  page = 1, limit = 20,
+}) {
+  const { baseCTE, params } = construireBaseSuivi({
+    siteId, ecoleId, anneeAcademiqueId, dateDebut, dateFin, filiereId, niveauId, groupeId, search,
+  });
 
   let statutCond = '';
   if (statut) {
@@ -163,4 +194,37 @@ async function getSuiviDistributions(client, {
   };
 }
 
-module.exports = { getSuiviDistributions, construireFiltresEtudiant };
+// Nombre d'étudiants inscrits par statut de distribution (site + école, année), en UNE requête —
+// même CTE que la page « Suivi des distributions » : « Restant à servir » des dashboards
+// (= NON_RECUPERE) et « Non récupérés » de la page sont désormais le même chiffre.
+async function getCompteursDistribution(client, { siteId, ecoleId, anneeAcademiqueId }) {
+  const { baseCTE, params } = construireBaseSuivi({ siteId, ecoleId, anneeAcademiqueId });
+  const result = await client.query(
+    `${baseCTE} SELECT statut_distribution, COUNT(*) AS nb FROM base GROUP BY statut_distribution`,
+    params
+  );
+  const parStatut = Object.fromEntries(result.rows.map((r) => [r.statut_distribution, parseInt(r.nb, 10)]));
+  const compteurs = {
+    total: Object.values(parStatut).reduce((s, n) => s + n, 0),
+    recupere: parStatut.RECUPERE ?? 0,
+    partiel: parStatut.PARTIELLEMENT_RECUPERE ?? 0,
+    non_recupere: parStatut.NON_RECUPERE ?? 0,
+    aucun_prevu: parStatut.AUCUN_ACCESSOIRE_PREVU ?? 0,
+    exemptes: parStatut.EXEMPTE ?? 0,
+  };
+  // Servis = ont reçu au moins un accessoire dû ; concernés = servis + restant à servir
+  // (exemptés et niveaux sans accessoire prévu exclus du taux de couverture).
+  compteurs.servis = compteurs.recupere + compteurs.partiel;
+  compteurs.concernes = compteurs.servis + compteurs.non_recupere;
+  compteurs.taux_couverture = compteurs.concernes > 0
+    ? Math.round((compteurs.servis / compteurs.concernes) * 100)
+    : 0;
+  return compteurs;
+}
+
+module.exports = {
+  getSuiviDistributions,
+  getCompteursDistribution,
+  construireFiltresEtudiant,
+  conditionExempte,
+};
