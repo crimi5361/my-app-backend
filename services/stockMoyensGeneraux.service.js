@@ -203,24 +203,59 @@ async function getEmplacementStockPourSite(dbClient, siteId) {
 // aucun des deux ne réutilise jamais un header existant), donc cette jointure résout sans ambiguïté.
 async function getDetailStockParArticle(dbClient, emplacementStockId) {
   const result = await dbClient.query(
-    `WITH mvts AS (
-       SELECT m.accessoire_id, m.type, m.quantite,
-         CASE WHEN m.type = 'distribution' THEN ld.est_supplementaire END AS est_supplementaire
+    // Correctif 2026-12-04 : une sortie 'distribution' dont la ligne de remise n'existe plus
+    // (ligne retirée — ex. polos des cours du soir —, ou reçu supprimé à la main en base) restait
+    // décomptée du Restant (le stock est bien sorti) mais n'apparaissait dans AUCUNE colonne : le
+    // tableau ne « bouclait » plus. Elle est désormais classée d'après son motif, écrit par le code
+    // lui-même (« Surplus payant — … » dans demandeSurplus.controller.js → vendu ; sinon gratuit).
+    // Sous-requêtes EXISTS plutôt que LEFT JOIN : une sortie n'est jamais comptée deux fois, même
+    // si plusieurs lignes de remise portaient le même (reçu, article).
+    //
+    // RETOUR d'une remise (correctif 2026-12-04) : 'ajustement_positif' avec reference_type =
+    // 'distribution' (reference_id = reçu d'origine) — jamais émis par l'écran Stock, dont les
+    // ajustements portent toujours reference_type = 'inventaire'. Un retour (polo repris à un
+    // étudiant du soir, remise annulée) est DÉDUIT de la colonne de la sortie d'origine (gratuit ou
+    // vendu) au lieu d'apparaître en « Ajustements » : « Distribué » reflète ce que les étudiants
+    // détiennent réellement. Le Restant, lui, est inchangé (somme signée du grand-livre).
+    `WITH base AS (
+       SELECT m.accessoire_id, m.type, m.quantite, m.reference_type, m.reference_id,
+         CASE
+           WHEN m.type <> 'distribution' THEN NULL
+           WHEN EXISTS (SELECT 1 FROM ligne_distribution ld
+                         WHERE ld.distribution_id = m.reference_id AND ld.accessoire_id = m.accessoire_id
+                           AND ld.est_supplementaire = true) THEN true
+           WHEN EXISTS (SELECT 1 FROM ligne_distribution ld
+                         WHERE ld.distribution_id = m.reference_id AND ld.accessoire_id = m.accessoire_id) THEN false
+           WHEN m.motif LIKE 'Surplus payant%' THEN true
+           ELSE false
+         END AS est_supplementaire
        FROM mouvement_stock m
-       LEFT JOIN ligne_distribution ld
-         ON m.type = 'distribution' AND ld.distribution_id = m.reference_id AND ld.accessoire_id = m.accessoire_id
        WHERE m.emplacement_stock_id = $1
+     ),
+     mvts AS (
+       SELECT b.accessoire_id, b.type, b.quantite,
+         (b.type = 'ajustement_positif' AND b.reference_type = 'distribution') AS est_retour,
+         CASE
+           WHEN b.type = 'distribution' THEN b.est_supplementaire
+           WHEN b.type = 'ajustement_positif' AND b.reference_type = 'distribution' THEN COALESCE((
+             SELECT o.est_supplementaire FROM base o
+             WHERE o.type = 'distribution' AND o.reference_id = b.reference_id AND o.accessoire_id = b.accessoire_id
+             LIMIT 1), false)
+         END AS est_supplementaire
+       FROM base b
      )
      SELECT
        a.id AS accessoire_id, a.code, a.nom,
        a.categorie_id, c.nom AS categorie_nom,
        a.cout_unitaire_reference, a.seuil_alerte_defaut,
        COALESCE(SUM(CASE WHEN mv.type = 'stock_initial' THEN mv.quantite ELSE 0 END), 0) AS stock_initial,
-       COALESCE(SUM(CASE WHEN mv.type = 'ajustement_positif' THEN mv.quantite
+       COALESCE(SUM(CASE WHEN mv.type = 'ajustement_positif' AND NOT mv.est_retour THEN mv.quantite
                           WHEN mv.type = 'ajustement_negatif' THEN -mv.quantite ELSE 0 END), 0) AS ajustements_net,
        COALESCE(SUM(CASE WHEN mv.type = 'reception' THEN mv.quantite ELSE 0 END), 0) AS recu,
-       COALESCE(SUM(CASE WHEN mv.type = 'distribution' AND mv.est_supplementaire = false THEN mv.quantite ELSE 0 END), 0) AS distribue_gratuit,
-       COALESCE(SUM(CASE WHEN mv.type = 'distribution' AND mv.est_supplementaire = true THEN mv.quantite ELSE 0 END), 0) AS distribue_surplus,
+       COALESCE(SUM(CASE WHEN mv.type = 'distribution' AND mv.est_supplementaire = false THEN mv.quantite
+                          WHEN mv.est_retour AND mv.est_supplementaire = false THEN -mv.quantite ELSE 0 END), 0) AS distribue_gratuit,
+       COALESCE(SUM(CASE WHEN mv.type = 'distribution' AND mv.est_supplementaire = true THEN mv.quantite
+                          WHEN mv.est_retour AND mv.est_supplementaire = true THEN -mv.quantite ELSE 0 END), 0) AS distribue_surplus,
        COALESCE(SUM(CASE WHEN mv.type = 'transfert_sortant' THEN mv.quantite ELSE 0 END), 0) AS transfere_sortant,
        COALESCE(SUM(CASE WHEN mv.type = 'transfert_entrant' THEN mv.quantite ELSE 0 END), 0) AS transfere_entrant,
        COALESCE(SUM(CASE WHEN mv.type IN ('reception','ajustement_positif','transfert_entrant','stock_initial') THEN mv.quantite
