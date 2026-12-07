@@ -17,7 +17,7 @@
 const db = require('../config/db.config');
 const { getEcoleScopeFromUser } = require('../services/ecoleScope.service');
 const { enregistrerMouvementStock, getEmplacementStockPourSite, getSoldeStock } = require('../services/stockMoyensGeneraux.service');
-const { getSuiviDistributions, conditionExempte } = require('../services/distributionSuivi.service');
+const { getSuiviDistributions, getManquantsParAccessoire, conditionExempte } = require('../services/distributionSuivi.service');
 
 // Cours du soir (2026-12-03) : aucun accessoire gratuit. Message unique, renvoyé par la fiche et
 // par le refus d'enregistrement.
@@ -558,22 +558,28 @@ exports.getSuivi = async (req, res) => {
     const page = parseInt(req.query.page, 10) || 1;
     const limit = parseInt(req.query.limit, 10) || 20;
 
-    const { rows, total } = await getSuiviDistributions(db, {
+    const filtres = {
       siteId,
       ecoleId,
       anneeAcademiqueId: parseInt(anneeAcademiqueId, 10),
       dateDebut: req.query.dateDebut || null,
       dateFin: req.query.dateFin || null,
-      statut: req.query.statut || null,
       filiereId: req.query.filiereId ? parseInt(req.query.filiereId, 10) : null,
       niveauId: req.query.niveauId ? parseInt(req.query.niveauId, 10) : null,
       groupeId: req.query.groupeId ? parseInt(req.query.groupeId, 10) : null,
       search: req.query.search || null,
-      page,
-      limit,
-    });
+    };
+    const statut = req.query.statut || null;
+    const { rows, total } = await getSuiviDistributions(db, { ...filtres, statut, page, limit });
 
-    res.status(200).json({ success: true, data: rows, pagination: { page, limit, total } });
+    // Détail des accessoires manquants (2026-12-07) — uniquement sur demande (avecManquants=1)
+    // et pour « Non récupérés » / « Partiellement récupérés » : cartes de la page Suivi.
+    let manquants;
+    if (req.query.avecManquants === '1' && statut) {
+      manquants = (await getManquantsParAccessoire(db, { ...filtres, statuts: [statut] }))[statut];
+    }
+
+    res.status(200).json({ success: true, data: rows, pagination: { page, limit, total }, ...(manquants ? { manquants } : {}) });
   } catch (error) {
     console.error('Erreur getSuivi (distribution):', error);
     res.status(500).json({ success: false, message: 'Erreur serveur.' });

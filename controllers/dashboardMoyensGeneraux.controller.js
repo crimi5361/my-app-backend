@@ -18,7 +18,7 @@ const { getEmplacementStockPourSite, getSoldesStockParEmplacement } = require('.
 // distributions ». « Restant à servir » = ses « Non récupérés » (auparavant : inscrits − étudiants
 // ayant un reçu de remise, ce qui comptait comme servi un reçu sans accessoire gratuit et créait
 // l'écart entre les deux écrans). Les cours du soir sont exemptés et comptés à part.
-const { getCompteursDistribution } = require('../services/distributionSuivi.service');
+const { getCompteursDistribution, getManquantsParAccessoire } = require('../services/distributionSuivi.service');
 
 exports.getDashboardMoyensGeneraux = async (req, res) => {
   try {
@@ -49,6 +49,7 @@ exports.getDashboardMoyensGeneraux = async (req, res) => {
       parFiliereResult,
       parNiveauResult,
       compteursDistribution,
+      manquantsDistribution,
       repartitionAccessoiresResult,
       mouvementsRecentsResult,
       etatStock,
@@ -83,6 +84,8 @@ exports.getDashboardMoyensGeneraux = async (req, res) => {
       // Partagée avec le Dashboard Fondateur et la page « Suivi des distributions » — une seule
       // définition dans distributionSuivi.service.js, jamais dupliquée.
       getCompteursDistribution(db, { siteId, ecoleId, anneeAcademiqueId: parseInt(anneeAcademiqueId, 10) }),
+      // Détail des accessoires manquants derrière « Restant à servir » / partiels (2026-12-07).
+      getManquantsParAccessoire(db, { siteId, ecoleId, anneeAcademiqueId: parseInt(anneeAcademiqueId, 10) }),
 
       db.query(`
         SELECT a.nom AS accessoire, COALESCE(SUM(ld.quantite), 0) AS total
@@ -120,6 +123,8 @@ exports.getDashboardMoyensGeneraux = async (req, res) => {
           etudiants_servis: compteursDistribution.servis,
           etudiants_restants: compteursDistribution.non_recupere,
           etudiants_partiels: compteursDistribution.partiel,
+          manquants_non_recuperes: manquantsDistribution.NON_RECUPERE,
+          manquants_partiels: manquantsDistribution.PARTIELLEMENT_RECUPERE,
           etudiants_exemptes: compteursDistribution.exemptes,
           etudiants_aucun_prevu: compteursDistribution.aucun_prevu,
           taux_couverture: compteursDistribution.taux_couverture,

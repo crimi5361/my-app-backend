@@ -222,9 +222,54 @@ async function getCompteursDistribution(client, { siteId, ecoleId, anneeAcademiq
   return compteurs;
 }
 
+// Détail des accessoires MANQUANTS (2026-12-07) — pour les cartes « Non récupérés » /
+// « Partiellement récupérés » (page Suivi des distributions) et « Restant à servir » (dashboard) :
+// pour chaque statut demandé, nombre d'étudiants de ce statut à qui il manque chaque accessoire
+// prévu pour leur niveau. Même CTE `base` que la liste et les compteurs (mêmes étudiants, mêmes
+// filtres), « reçu » = ligne gratuite (est_supplementaire = false) de l'année, comme recus_agg.
+// Pour « Non récupérés », chaque accessoire prévu manque par définition : la somme des nombres
+// dépasse donc le nombre d'étudiants dès qu'un niveau prévoit plusieurs accessoires.
+const STATUTS_AVEC_MANQUANTS = ['NON_RECUPERE', 'PARTIELLEMENT_RECUPERE'];
+async function getManquantsParAccessoire(client, {
+  siteId, ecoleId, anneeAcademiqueId,
+  dateDebut = null, dateFin = null,
+  filiereId = null, niveauId = null, groupeId = null, search = null,
+  statuts = STATUTS_AVEC_MANQUANTS,
+}) {
+  const statutsValides = statuts.filter((s) => STATUTS_AVEC_MANQUANTS.includes(s));
+  const resultat = Object.fromEntries(statutsValides.map((s) => [s, []]));
+  if (statutsValides.length === 0) return resultat;
+
+  const { baseCTE, params } = construireBaseSuivi({
+    siteId, ecoleId, anneeAcademiqueId, dateDebut, dateFin, filiereId, niveauId, groupeId, search,
+  });
+  params.push(statutsValides);
+  const result = await client.query(
+    `${baseCTE}
+     SELECT b.statut_distribution AS statut, a.id AS accessoire_id, a.nom, COUNT(*) AS nombre
+     FROM base b
+     JOIN dus_par_niveau dpn ON dpn.niveau_libelle = b.niveau
+     JOIN accessoire a ON a.id = dpn.accessoire_id
+     WHERE b.statut_distribution = ANY($${params.length}::text[])
+       AND NOT EXISTS (
+         SELECT 1 FROM ligne_distribution ld
+         WHERE ld.etudiant_id = b.id AND ld.annee_academique_id = $1
+           AND ld.est_supplementaire = false AND ld.accessoire_id = dpn.accessoire_id
+       )
+     GROUP BY b.statut_distribution, a.id, a.nom
+     ORDER BY COUNT(*) DESC, a.nom`,
+    params
+  );
+  for (const r of result.rows) {
+    resultat[r.statut].push({ accessoire_id: r.accessoire_id, nom: r.nom, nombre: parseInt(r.nombre, 10) });
+  }
+  return resultat;
+}
+
 module.exports = {
   getSuiviDistributions,
   getCompteursDistribution,
+  getManquantsParAccessoire,
   construireFiltresEtudiant,
   conditionExempte,
 };
