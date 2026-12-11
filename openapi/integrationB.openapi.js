@@ -281,7 +281,9 @@ aucun secret de ses clients ; retirer une clé publique révoque l'accès). Voir
 - Revendications vérifiées : \`iss\` = émetteur déclaré du client, \`aud = iipea-application-a-integration\`
   (la même pour tous), \`exp\`, \`iat\` et \`jti\` obligatoires, \`scope\` (liste séparée par des espaces).
 - **Un jeton ne sert qu'une fois** : A enregistre chaque \`jti\` (par émetteur) jusqu'à son expiration et
-  refuse un rejeu (401 \`JETON_REJOUE\`). Le client signe donc un jeton par requête (durée prévue : 5 minutes).
+  refuse un rejeu (401 \`JETON_REJOUE\`). Le client signe donc un jeton par requête.
+- **Durée de vie : 5 minutes au plus** (\`exp - iat <= 300\`) ; un jeton plus long, ou dont \`iat\` est
+  dans le futur (plus d'une minute d'avance), est refusé (401 \`JETON_INVALIDE\`).
 - **Scopes effectifs = scopes demandés dans le jeton ET accordés au client** par A ; un scope demandé
   mais non accordé est ignoré (403 \`SCOPE_INSUFFISANT\` sur la route qui l'exige).
 - Scopes : \`referentiel:read\`, \`etudiants:read\`, \`assiduite:read\` (lectures) ;
@@ -340,14 +342,16 @@ ne sont pas décrites ici.
   \`{ id_evenement, type, emis_le, donnees }\`, en-tête \`X-IIPEA-Signature: t=<horodatage Unix>,v1=<HMAC-SHA256
   hexa de "<t>.<corps brut>">\`. Types : \`reference_modifiee\`, \`appartenance_modifiee\`,
   \`accuse_traitement\` (contrat A ↔ B, \`webhooks\`). Accusé attendu : 200 \`{ id_evenement, statut }\`.
-- **E-learning** : \`POST https://{hote-elearning}/api/integration/v1/evenements\`, JSON
-  \`{ id, type, donnees }\`, en-têtes \`X-IIPEA-Client: iipea-application-a\`, \`X-IIPEA-Horodatage:
-  <secondes Unix>\`, \`X-IIPEA-Signature: sha256=<HMAC-SHA256 hexa de "<horodatage>.<corps brut>">\`. Type
-  émis : \`etudiant.groupe_modifie\` (\`donnees\` : \`etudiant_id\`, \`groupe_id\`). Accusé : 202 reçu,
-  200 déjà reçu.
+- **E-learning** (contrat \`contrat-api-elearning.yaml\` v1.0.0, \`POST /evenements\`, sécurité
+  \`signatureHmac\`) : \`POST https://iipea.tech/api/integration/v1/evenements\`, JSON
+  \`{ id, type, donnees }\`, en-têtes \`X-IIPEA-Client: iipea-application-a\` et \`X-IIPEA-Signature:
+  t=<horodatage Unix>,v1=<HMAC-SHA256 hexa de "<t>.<corps brut>">\` (même format que pour B ; le corps
+  signé est envoyé tel quel). Type émis : \`etudiant.groupe_modifie\` (\`donnees\` : \`etudiant_id\`,
+  \`groupe_id\`). Accusé : 202 \`{ statut: recu }\`, 200 \`{ statut: deja_recu }\` (même \`id\`) ;
+  401 = signature ou horodatage refusés (écart toléré : 5 minutes).
 - Un même avis garde son identifiant à chaque essai (le destinataire ignore un doublon). Sans réponse
-  2xx : nouvel essai à 1 min, 5 min, 30 min, 2 h puis toutes les 6 h pendant 3 jours ; 400, 404 ou
-  422 arrêtent la reprise. A conserve l'accusé de réception de chaque avis.
+  2xx : nouvel essai à 1 min, 5 min, 30 min, 2 h puis toutes les 6 h pendant 3 jours ; 400, 404,
+  413 ou 422 arrêtent la reprise. A conserve l'accusé de réception de chaque avis.
 
 ## Environnements
 Cette page est servie par le serveur qui la publie ; le serveur « relatif » ci-dessous désigne donc
@@ -650,7 +654,8 @@ const spec = {
         description: 'JWT RS256 signé par un client déclaré (Application B, e-learning) avec sa clé privée, à usage unique. '
           + 'En-tête : `kid` obligatoire. Revendications : `iss` = émetteur du client (`iipea-application-b`, '
           + '`iipea-elearning`), `aud` = `iipea-application-a-integration`, '
-          + '`iat`, `exp`, `jti` (unique) et `scope`. Un jeton déjà présenté est refusé (`JETON_REJOUE`) : '
+          + '`iat`, `exp` (5 minutes au plus après `iat`), `jti` (unique) et `scope`. '
+          + 'Un jeton déjà présenté est refusé (`JETON_REJOUE`) : '
           + 'dans « Try it out », coller un jeton neuf pour chaque appel. Aucun jeton d\'utilisateur de A '
           + "n'est accepté.",
       },

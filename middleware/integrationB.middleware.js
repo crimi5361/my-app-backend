@@ -40,6 +40,10 @@ const SCOPES_CONNUS = new Set([...SCOPES_LECTURE, ...SCOPES_EVENEMENTS, SCOPE_CO
 const SCOPES_APPLICATION_B = [...SCOPES_LECTURE, ...SCOPES_EVENEMENTS];
 
 const JTI_LONGUEUR_MAX = 100;  // colonne integration_b_jeton_vu.jti
+/** Durée de vie maximale d'un jeton (contrats A ↔ B et e-learning : 5 minutes, usage unique). */
+const DUREE_VIE_MAX_S = 300;
+/** Écart d'horloge toléré sur `iat` (jeton émis « dans le futur »). */
+const ECART_HORLOGE_S = 60;
 
 function probleme(res, statut, code, titre, reessayable = false) {
   return res
@@ -206,6 +210,11 @@ function authentifierClient(scopeRequis = '', { emetteurs = null } = {}) {
     if (!charge.jti || typeof charge.jti !== 'string' || !charge.exp || !charge.iat) {
       return probleme(res, 401, 'JETON_INVALIDE', 'Revendications obligatoires absentes');
     }
+    // Jeton court : au plus 5 minutes entre iat et exp, iat pas dans le futur.
+    if (typeof charge.iat !== 'number' || charge.exp - charge.iat > DUREE_VIE_MAX_S
+        || charge.iat > Math.floor(Date.now() / 1000) + ECART_HORLOGE_S) {
+      return probleme(res, 401, 'JETON_INVALIDE', 'Jeton trop long (plus de 5 minutes) ou émis dans le futur');
+    }
     // Anti-rejeu par émetteur ; les jti de B restent enregistrés tels quels (comme avant).
     const cleRejeu = emetteur === EMETTEUR ? charge.jti : `${emetteur}|${charge.jti}`;
     if (cleRejeu.length > JTI_LONGUEUR_MAX) {
@@ -246,4 +255,5 @@ module.exports = {
   SCOPES_EVENEMENTS,
   SCOPE_CONTACTS,
   SCOPES_APPLICATION_B,
+  DUREE_VIE_MAX_S,
 };

@@ -6,7 +6,7 @@ Routes machine sous **`/api/integration/v1`**, réservées aux clients déclaré
 
 | Fichier | Rôle |
 | --- | --- |
-| `middleware/integrationB.middleware.js` | Vérifie le jeton machine de chaque client déclaré (`CLIENTS_INTEGRATION`) : JWT RS256, `kid`, émetteur, audience, `jti` jamais rejoué (par émetteur), scopes demandés ∩ accordés ; renseigne `req.client` (et `req.applicationB` pour B) |
+| `middleware/integrationB.middleware.js` | Vérifie le jeton machine de chaque client déclaré (`CLIENTS_INTEGRATION`) : JWT RS256, `kid`, émetteur, audience, durée de vie de 5 minutes au plus, `jti` jamais rejoué (par émetteur), scopes demandés ∩ accordés ; renseigne `req.client` (et `req.applicationB` pour B) |
 | `routes/integrationB.routes.js` | Les routes du contrat |
 | `services/integrationB/ressources.js` | Correspondance tables de A → ressources du contrat (identifiants publics, minimisation, jamais de taux horaire) |
 | `services/integrationB/lecture.js` | Pagination par curseur, `modifie_depuis`, filtres, ETag, effectif d'un groupe |
@@ -71,7 +71,7 @@ Ce qu'elle ajoute : `uuid_public` et `modifie_le` (déclencheur) sur les tables 
   - `relancee_le` ;
   - un index d'envoi par destinataire.
 
-  Aucune table métier de A n'est touchée. Elle a été validée sur la base locale de test : application, rejeu, annulation, retour exact à l'état initial, réapplication. **Elle ne figure pas encore dans le paquet de livraison** `D:\livraison-integration-ab\` (scripts Neon 00/10/20/90), préparé pour 001 → 004.
+  Aucune table métier de A n'est touchée. Elle a été validée sur la base locale de test : application, rejeu, annulation, retour exact à l'état initial, réapplication. Elle est intégrée au paquet de livraison Neon (hors dépôt) : exécution encadrée 001 → 005, contrôles avant/après, retour arrière de la seule 005 (`91`) ou complet (`90`). **Ni exécutée sur Neon, ni rejouée par ces scripts en local.** Le worker de notifications exige 005 ; l'API HTTP non.
 - `005_notifications_multi_destinataires_annulation.sql` : refuse s'il existe des notifications pour un autre destinataire que B ; sinon rétablit la contrainte de 002 et retire les colonnes (accusés perdus). À ne pas exécuter sans autorisation.
 - **Base de production qui a déjà reçu l'adaptation des référentiels** (`uuid_public` / `modifie_le` sur 7 tables, marqueur `integration-b:adaptation-referentiels-neon:v1`) : ne jamais y lancer `001_…_annulation.sql`, qui supprimerait des identifiants publics déjà synchronisés par B. Le retour arrière dédié est transmis hors dépôt avec la procédure de livraison.
 
@@ -114,7 +114,8 @@ CLIENTS_INTEGRATION=/chemin/vers/clients-integration.json
 }
 ```
 
-- Même audience pour tous : `iipea-application-a-integration`.
+- Même audience pour tous : `iipea-application-a-integration`. Jeton de **5 minutes au plus** (`exp - iat <= 300`, `iat` jamais dans le futur de plus d'une minute) : un jeton plus long est refusé (401), comme l'exigent le contrat A ↔ B et celui de l'e-learning.
+- Fichier de production prêt (clés **publiques** seulement, vérifiées identiques à l'annexe de Christopher) : `env/clients_integration.production.json` du paquet de livraison, avec `b-prod-2026` et `elearning-2026`.
 - Retirer une clé révoque l'accès (deux kids pendant une rotation). A ne stocke aucun secret de ses clients.
 - Le fichier est vérifié au premier appel : JSON lisible, scopes connus, clés publiques RSA (une clé privée est refusée), `etudiants:contact` jamais accordé à B. S'il est invalide, toutes les routes répondent 503 et l'erreur est journalisée. Les clés sont lues une fois : redémarrer après modification.
 - **Compatibilité** : l'ancienne variable `CLES_PUBLIQUES_APPLICATION_B` (fichier `{ "<kid>": "<PEM>" }`) ou `CLE_PUBLIQUE_APPLICATION_B` reste acceptée. Elle déclare B seul, avec les scopes de son contrat (jamais `etudiants:contact`). Elle est ignorée si `CLIENTS_INTEGRATION` décrit déjà `iipea-application-b`.
@@ -132,12 +133,12 @@ Puis, à côté du serveur : `node scripts/integrationB.js tout --boucle 60` (d�
 
 - **Premier passage** : les curseurs sont posés à « maintenant », rien n'est renvoyé (les destinataires viennent de tout relire).
 - **Format B** (contrat A ↔ B) : `{ id_evenement, type, emis_le, donnees }`, signé `X-IIPEA-Signature: t=…,v1=…`. Types émis : `reference_modifiee`, `appartenance_modifiee`, `accuse_traitement`.
-- **Format e-learning** (étape 4) : `{ id, type, donnees }`, en-têtes `X-IIPEA-Client: iipea-application-a`, `X-IIPEA-Horodatage` et `X-IIPEA-Signature: sha256=<HMAC-SHA256 hexa de "<horodatage>.<corps brut>">`. Seul type émis : `etudiant.groupe_modifie` `{ etudiant_id, groupe_id }`, lors d'un changement de groupe. Aucune ligne n'est mise en file pour l'e-learning tant que `URL_NOTIFICATIONS_ELEARNING` est absente.
+- **Format e-learning** (`contrat-api-elearning.yaml` v1.0.0, `POST /evenements`) : `{ id, type, donnees }`, en-têtes `X-IIPEA-Client: iipea-application-a` et `X-IIPEA-Signature: t=<horodatage Unix>,v1=<HMAC-SHA256 hexa de "<t>.<corps brut>">`, même format que pour B. Le corps signé est envoyé tel quel. L'ancien format (`X-IIPEA-Horodatage` + `sha256=`) n'est plus émis. Seul type émis : `etudiant.groupe_modifie` `{ etudiant_id, groupe_id }`, lors d'un changement de groupe. Aucune ligne n'est mise en file pour l'e-learning tant que `URL_NOTIFICATIONS_ELEARNING` est absente.
 - **Accusés de réception** : la réponse de chaque destinataire est conservée (`accuse_statut`, `accuse`, `accuse_le`).
   - B : `recue` / `deja_recue` lus dans sa réponse `{ id_evenement, statut }`.
-  - E-learning : 202 → `recue`, 200 → `deja_recue`.
+  - E-learning : 202 `{ statut: recu }` → `recue`, 200 `{ statut: deja_recu }` → `deja_recue`. Un 401 (signature ou horodatage refusés) est réessayé.
   - Une réponse 2xx sans accusé reconnaissable est notée `sans_accuse`.
-- **Reprise** : à 1 min, 5 min, 30 min, 2 h, puis toutes les 6 h pendant 3 jours. Un refus définitif (400, 404, 422) arrête la reprise (statut `abandonnee`, motif conservé).
+- **Reprise** : à 1 min, 5 min, 30 min, 2 h, puis toutes les 6 h pendant 3 jours. Un refus définitif (400, 404, 413, 422) arrête la reprise (statut `abandonnee`, motif conservé).
 - **Relance manuelle** : `node scripts/integrationB.js relancer --id <id_evenement>` ou `relancer --abandonnees [--destination iipea-elearning]`.
 - Un destinataire non configuré n'empêche pas l'autre : ses lignes restent en file, intactes. En production, une URL non https est refusée. Une redirection n'est jamais suivie.
 
@@ -190,13 +191,15 @@ Si `npm run test:integration-b` s'arrête sur « Unable to deserialize cloned da
 1. Relire la migration (ajouts uniquement) puis l'appliquer sur une **copie** de la base de production, lancer `npm run test:integration-b` sur une base locale préparée, puis l'appliquer sur Neon (production) avant de déployer le code.
 2. Fusionner `livraison/integration-a-b` (construite sur `develop_crimi`) dans `develop_crimi`, déployer. Ne pas fusionner `integration-application-b` telle quelle : elle part d'un état de septembre et ne contient ni les notes de B, ni la clôture des PV, ni Swagger.
 3. Placer hors du dépôt le fichier `CLIENTS_INTEGRATION` : clé de **production** de B (`b-prod-2026`, différente de la clé de développement `b-dev`) et, quand l'e-learning est ouvert, la sienne (`elearning-2026`). Ces clés publiques sont transmises par Christopher. Renseigner `CLIENTS_INTEGRATION` dans `.env.production`. Si seule B est ouverte, l'ancienne variable `CLES_PUBLIQUES_APPLICATION_B` suffit.
-4. Vérifier : sans jeton, `GET /api/integration/v1/sante` et toute autre route refusent (401 `JETON_ABSENT`) ; avec un jeton de B, `/sante` répond 200. Documentation : `/api/docs/` (après avoir renseigné `DOCS_INTEGRATION_B_UTILISATEUR` / `DOCS_INTEGRATION_B_MOT_DE_PASSE` dans `.env.production`).
+4. Vérifier : sans jeton, `GET /api/integration/v1/sante` et toute autre route refusent (401 `JETON_ABSENT`) ; avec un jeton de B, `/sante` répond 200. `/sante` exige un jeton : c'est le contrat A ↔ B (`security: jetonMachine`) et l'état d'origine de la branche `integration-application-b`. Le « 200 sans jeton » du document de Christopher reprend la règle du `/sante` **de l'e-learning** (`security: []`), qui ne s'applique pas à A. Pour une sonde sans jeton, utiliser `GET /health` (hors API d'intégration). Documentation : `/api/docs/` (après avoir renseigné `DOCS_INTEGRATION_B_UTILISATEUR` / `DOCS_INTEGRATION_B_MOT_DE_PASSE` dans `.env.production`).
 5. Communiquer à l'équipe de B : l'URL publique de l'API, le `kid` enregistré, la date d'application de la migration.
 
 ## Reste à réaliser (blocs suivants, à planifier ensemble)
 
-- **E-learning, en attente de son contrat** (`contrat-api-elearning.yaml`, dépôt IIPEA-ELearning, non transmis à A) : noms et charges des autres événements utiles (nouvel étudiant, changement de statut d'inscription, maquette modifiée). Seul `etudiant.groupe_modifie` est fixé (étape 4). Il faut aussi confirmer que `groupe_id` désigne l'identifiant public du groupe de A, comme dans le reste de l'API.
-- **Paquet de livraison** : ajouter la migration 005 aux scripts Neon (`10_executer_migrations.sql`, contrôles 00/20, retour arrière 90) avant toute mise en production des notifications multi-destinataires.
+- **E-learning, contrat reçu le 11/12/2026** (`contrat-api-elearning.yaml` v1.0.0, README v1) : le contrat fixe l'enveloppe (`{ id, type, donnees }`, signature, accusés) mais pas les noms ni les charges des autres notifications attendues de A (« nouvel étudiant », « étudiant sorti »). Seul `etudiant.groupe_modifie` est fixé. À confirmer aussi : que `groupe_id` désigne l'identifiant public du groupe de A, et que l'e-learning lit les e-mails sur `/etudiants/contacts` (scope `etudiants:contact`) : son README ne cite que `etudiants:read`. Détail : `INTEGRATION_ELEARNING_EVENEMENTS.md`.
+- **Répétition du paquet Neon avec 005** sur une base locale (`00` → `10` → `20` → `91` → `10` → `90`) avant toute application sur Neon.
+- **Défaut existant (B et e-learning)** : un étudiant affecté puis retiré d'un groupe **le même jour** n'est pas notifié. Le déclencheur de 001/004 supprime alors la ligne d'historique, et le détecteur ne la voit plus. Correction à décider : voir `INTEGRATION_ELEARNING_EVENEMENTS.md`, § 4.
+- **E-learning** : état de `etudiant.groupe_modifie`, matrice des autres événements et questions pour Christopher dans `INTEGRATION_ELEARNING_EVENEMENTS.md`.
 
 - **Décision attendue** : procédure de correction d'une note APRÈS clôture d'un PV (aujourd'hui refusée sans exception) : qui l'autorise dans A, et comment rouvrir la délibération.
 - Front-end : bouton « Clôturer le PV » (route POST ci-dessus) et affichage de la provenance dans l'écran PV React (le JSON porte déjà `source_note`, `provenance_notes`, `cloture`).

@@ -3,9 +3,11 @@
 //    - rien n'est mis en file pour l'e-learning tant que son URL n'est pas configurée ;
 //    - changement de groupe : `etudiant.groupe_modifie` { etudiant_id, groupe_id }, sans doublon,
 //      en plus de `appartenance_modifiee` pour B ;
-//    - format de l'étape 4 : X-IIPEA-Client, X-IIPEA-Horodatage, X-IIPEA-Signature sha256=…
+//    - format du contrat de l'e-learning (v1.0.0) : X-IIPEA-Client, X-IIPEA-Signature t=…,v1=…
 //      (vérifiée indépendamment, comme le ferait l'e-learning), corps { id, type, donnees } ;
-//    - accusés : 202 → recue, 200 (même id) → deja_recue ; 401 → nouvel essai ; 422 → abandon ;
+//      l'ancien en-tête X-IIPEA-Horodatage n'est plus émis ;
+//    - accusés : 202 { statut: recu } → recue, 200 { statut: deja_recu } (même id) → deja_recue ;
+//      2xx sans accusé du contrat → sans_accuse ; 401 → nouvel essai ; 413 et 422 → abandon ;
 //      relance manuelle d'une notification abandonnée ;
 //    - B non configuré ne bloque pas l'e-learning (et ses lignes restent intactes) ;
 //    - https obligatoire en production ; le secret n'apparaît jamais dans le journal.
@@ -34,15 +36,19 @@ let urlElearning;
 const recues = [];
 const dejaRecus = new Set();
 let reponseForcee = null;
+let reponseBrute = null;  // { code, corps } : réponse hors contrat (proxy, page HTML)
 
-/** Vérification indépendante, comme l'e-learning : horodatage ± 5 min, HMAC de "<t>.<corps brut>". */
+/**
+ * Vérification indépendante, comme l'e-learning (contrat-api-elearning.yaml, POST /evenements) :
+ * `X-IIPEA-Signature: t=<secondes Unix>,v1=<hexa>`, HMAC-SHA256 de "<t>.<corps brut>", t ± 5 min.
+ */
 function signatureValide(entetes, corpsBrut) {
-  const t = entetes['x-iipea-horodatage'];
-  const m = /^sha256=([0-9a-f]{64})$/.exec(entetes['x-iipea-signature'] || '');
-  if (!m || !/^\d+$/.test(t || '') || Math.abs(Date.now() / 1000 - Number(t)) > 300) return false;
-  const attendu = crypto.createHmac('sha256', SECRET).update(`${t}.${corpsBrut}`).digest('hex');
-  return crypto.timingSafeEqual(Buffer.from(attendu), Buffer.from(m[1]));
+  const m = /^t=(\d+),v1=([0-9a-f]{64})$/.exec(entetes['x-iipea-signature'] || '');
+  if (!m || Math.abs(Date.now() / 1000 - Number(m[1])) > 300) return false;
+  const attendu = crypto.createHmac('sha256', SECRET).update(`${m[1]}.${corpsBrut}`).digest('hex');
+  return crypto.timingSafeEqual(Buffer.from(attendu), Buffer.from(m[2]));
 }
+const horodatage = (entetes) => Number(/^t=(\d+),/.exec(entetes['x-iipea-signature'] || '')?.[1]);
 
 const journal = { lignes: [], log(l) { this.lignes.push(l); }, warn(l) { this.lignes.push(l); } };
 const envoyer = () => notifications.envoyerEnAttente({ journal });
@@ -69,12 +75,17 @@ before(async () => {
     req.on('data', (morceau) => { corps += morceau; });
     req.on('end', () => {
       const json = JSON.parse(corps);
-      recues.push({ entetes: req.headers, signatureValide: signatureValide(req.headers, corps), corps: json, chemin: req.url });
-      let statut = dejaRecus.has(json.id) ? 200 : 202;
+      const valide = signatureValide(req.headers, corps);
+      recues.push({ entetes: req.headers, signatureValide: valide, corps: json, chemin: req.url });
+      if (reponseBrute) { res.writeHead(reponseBrute.code, { 'Content-Type': 'text/html' }); res.end(reponseBrute.corps); return; }
+      // Comme l'e-learning : signature ou horodatage refusés → 401, avant tout dédoublonnage.
+      let statut = !valide ? 401 : dejaRecus.has(json.id) ? 200 : 202;
       if (reponseForcee) statut = reponseForcee;
       if (statut === 202) dejaRecus.add(json.id);
       res.writeHead(statut, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(statut < 300 ? { id: json.id, statut: statut === 202 ? 'recu' : 'deja_recu' } : { erreur: statut }));
+      // Corps exacts du contrat : { statut: recu | deja_recu } ; erreurs { erreur: { code, message } }.
+      res.end(JSON.stringify(statut < 300 ? { statut: statut === 202 ? 'recu' : 'deja_recu' }
+        : { erreur: { code: statut === 401 ? 'signature_invalide' : 'requete_invalide', message: 'refus simulé' } }));
     });
   });
   await new Promise((resolve) => { fauxElearning.listen(0, resolve); });
@@ -113,7 +124,7 @@ test('e-learning configuré : etudiant.groupe_modifie { etudiant_id, groupe_id }
   assert.equal((await lignes('iipea-elearning')).length, 1);
 });
 
-test('envoi : format et signature de l’étape 4, accusé 202 → recue ; B non configuré reste en file intact', async () => {
+test('envoi : format et signature du contrat e-learning, accusé 202 → recue ; B non configuré reste en file intact', async () => {
   const avantB = await lignes('iipea-application-b');
   const bilan = await envoyer();
   assert.match(bilan.erreur, /URL_NOTIFICATIONS_APPLICATION_B/);
@@ -123,7 +134,11 @@ test('envoi : format et signature de l’étape 4, accusé 202 → recue ; B non
   assert.equal(r.signatureValide, true);
   assert.equal(r.chemin, '/api/integration/v1/evenements');
   assert.equal(r.entetes['x-iipea-client'], 'iipea-application-a');
+  assert.match(r.entetes['x-iipea-signature'], /^t=\d+,v1=[0-9a-f]{64}$/);
+  assert.equal(r.entetes['x-iipea-horodatage'], undefined, 'ancien format plus émis');
   assert.match(r.entetes['content-type'], /^application\/json/);
+  assert.match(r.corps.type, /^[a-z_]+(\.[a-z_]+)+$/);  // motif du contrat
+  assert.ok(r.corps.id.length <= 128);
   assert.deepEqual(Object.keys(r.corps).sort(), ['donnees', 'id', 'type']);
   const [n] = await lignes('iipea-elearning');
   assert.equal(r.corps.id, n.id_evenement);
@@ -185,6 +200,47 @@ test('production : URL non https refusée, rien n’est envoyé', async () => {
     delete process.env.NODE_ENV;
   }
   assert.equal((await envoyer()).envoyees, 1);
+});
+
+test('secret différent de celui de l’e-learning : 401, nouvel essai ; secret corrigé : accepté', async () => {
+  await changerGroupe('DEMO-2026-0004', 2);
+  await notifications.detecter();
+  const nouvelle = (await lignes('iipea-elearning')).find((l) => l.statut === 'a_envoyer');
+  process.env.SECRET_NOTIFICATIONS_ELEARNING = crypto.randomBytes(32).toString('hex');
+  try {
+    assert.equal((await envoyer()).reportees, 1);
+  } finally {
+    process.env.SECRET_NOTIFICATIONS_ELEARNING = SECRET;
+  }
+  assert.equal(recues[recues.length - 1].signatureValide, false);
+  let l = (await lignes('iipea-elearning')).find((x) => x.id === nouvelle.id);
+  assert.deepEqual([l.statut, l.dernier_code_http, l.accuse_statut], ['a_envoyer', 401, null]);
+  await pool.query('UPDATE integration_b_notification SET prochain_essai_le = now() WHERE id = $1', [nouvelle.id]);
+  assert.equal((await envoyer()).envoyees, 1);
+  l = (await lignes('iipea-elearning')).find((x) => x.id === nouvelle.id);
+  assert.deepEqual([l.statut, l.dernier_code_http, l.accuse_statut], ['envoyee', 202, 'recue']);
+  assert.equal(recues[recues.length - 1].corps.id, nouvelle.id_evenement);  // même id à chaque essai
+});
+
+test('413 (trop volumineux) : abandon ; 2xx hors contrat : envoyée mais « sans_accuse »', async () => {
+  await changerGroupe('DEMO-2026-0004', 1);
+  await notifications.detecter();
+  const nouvelle = (await lignes('iipea-elearning')).find((l) => l.statut === 'a_envoyer');
+  reponseForcee = 413;
+  try {
+    assert.equal((await envoyer()).abandonnees, 1);
+  } finally {
+    reponseForcee = null;
+  }
+  assert.equal(await notifications.relancer({ idEvenement: nouvelle.id_evenement }), 1);
+  reponseBrute = { code: 200, corps: '<html>passerelle</html>' };
+  try {
+    assert.equal((await envoyer()).envoyees, 1);
+  } finally {
+    reponseBrute = null;
+  }
+  const l = (await lignes('iipea-elearning')).find((x) => x.id === nouvelle.id);
+  assert.deepEqual([l.statut, l.dernier_code_http, l.accuse_statut], ['envoyee', 200, 'sans_accuse']);
 });
 
 test('le secret n’apparaît ni dans le journal ni dans la file', async () => {

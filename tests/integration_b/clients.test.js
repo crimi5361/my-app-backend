@@ -4,6 +4,8 @@
 //    - configuration CLIENTS_INTEGRATION (émetteur → scopes accordés + clés), validation ;
 //    - scopes effectifs = demandés ∩ accordés ; routes d'événements réservées à B ;
 //    - émetteur / clé croisés refusés, anti-rejeu par émetteur, révocation par retrait de clé ;
+//    - exigences du contrat de l'e-learning (v1.0.0) sur les jetons : iss iipea-elearning, kid
+//      elearning-2026, aud iipea-application-a-integration, RS256 seul, 5 minutes au plus, jti ;
 //    - contacts : champs exacts, repli e-mail / téléphone, jamais de donnée des parents,
 //      pagination, ETag, modifie_depuis, filtre groupe_id.
 //  Base de TESTS locale (voir outils.js). Les contacts posés sur les étudiants DEMO sont fictifs
@@ -39,7 +41,7 @@ function ecrireConfiguration(contenu) {
 }
 const CONFIGURATION = {
   'iipea-application-b': { scopes: SCOPES_B, cles: { 'b-test': pem(B.publicKey) } },
-  'iipea-elearning': { scopes: SCOPES_ELEARNING, cles: { 'elearning-test': pem(ELEARNING.publicKey) } },
+  'iipea-elearning': { scopes: SCOPES_ELEARNING, cles: { 'elearning-2026': pem(ELEARNING.publicKey) } },
 };
 ecrireConfiguration(CONFIGURATION);
 process.env.CLIENTS_INTEGRATION = FICHIER;
@@ -57,7 +59,7 @@ let contactsInitiaux = [];
 
 const EMETTEURS = {
   b: { iss: 'iipea-application-b', kid: 'b-test', cle: B.privateKey },
-  elearning: { iss: 'iipea-elearning', kid: 'elearning-test', cle: ELEARNING.privateKey },
+  elearning: { iss: 'iipea-elearning', kid: 'elearning-2026', cle: ELEARNING.privateKey },
 };
 
 function jeton(client, scope, { iss, kid, cle, jti } = {}) {
@@ -125,7 +127,7 @@ test('configuration : chaque émetteur a ses scopes et ses clés', () => {
   const clients = middleware.chargerClients({ CLIENTS_INTEGRATION: FICHIER });
   assert.deepEqual(Object.keys(clients).sort(), ['iipea-application-b', 'iipea-elearning']);
   assert.deepEqual([...clients['iipea-elearning'].scopes].sort(), [...SCOPES_ELEARNING].sort());
-  assert.deepEqual(Object.keys(clients['iipea-elearning'].cles), ['elearning-test']);
+  assert.deepEqual(Object.keys(clients['iipea-elearning'].cles), ['elearning-2026']);
 });
 
 test('configuration : compatibilité avec les anciennes variables de B (sans etudiants:contact)', () => {
@@ -238,6 +240,87 @@ test('révocation : retirer la clé de l’e-learning coupe son accès, B n’es
     ecrireConfiguration(CONFIGURATION);
     middleware.oublierCles();
   }
+});
+
+// --- Jetons de l'e-learning : exigences du contrat ---------------------------------------------
+
+/** Jeton e-learning « à la main » : charge et options libres (cas refusés). */
+function jetonLibre(charge, options = {}) {
+  return jwt.sign({ scope: 'referentiel:read', jti: crypto.randomUUID(), ...charge }, ELEARNING.privateKey, {
+    algorithm: 'RS256', issuer: 'iipea-elearning', audience: 'iipea-application-a-integration',
+    keyid: 'elearning-2026', ...options,
+  });
+}
+
+test('contrat e-learning : jeton de 5 minutes exactement accepté ; plus long ou émis dans le futur refusé', async () => {
+  assert.equal((await appeler('/groupes', jetonLibre({}, { expiresIn: 300 }))).statut, 200);
+  const long = await appeler('/groupes', jetonLibre({}, { expiresIn: 301 }));
+  assert.equal(long.statut, 401);
+  assert.equal(long.corps.code, 'JETON_INVALIDE');
+  const heure = await appeler('/groupes', jetonLibre({}, { expiresIn: '1h' }));
+  assert.equal(heure.statut, 401);
+  const maintenant = Math.floor(Date.now() / 1000);
+  const futur = await appeler('/groupes', jetonLibre({ iat: maintenant + 600, exp: maintenant + 900 }));
+  assert.equal(futur.statut, 401);
+  // B est soumis à la même règle (ses jetons font 300 s : apps/integration/jeton.py).
+  assert.equal((await appeler('/groupes', jwt.sign({ scope: 'referentiel:read', jti: crypto.randomUUID() }, B.privateKey, {
+    algorithm: 'RS256', expiresIn: '10m', issuer: 'iipea-application-b', audience: 'iipea-application-a-integration', keyid: 'b-test',
+  }))).statut, 401);
+});
+
+test('contrat e-learning : audience, algorithme, kid, jti, expiration', async () => {
+  const cas = {
+    'audience de l’API e-learning': jetonLibre({}, { expiresIn: 300, audience: 'iipea-elearning-integration' }),
+    'sans audience': jwt.sign({ scope: 'referentiel:read', jti: crypto.randomUUID() }, ELEARNING.privateKey,
+      { algorithm: 'RS256', issuer: 'iipea-elearning', keyid: 'elearning-2026', expiresIn: 300 }),
+    'HS256 signé avec la clé publique': jwt.sign({ scope: 'referentiel:read', jti: crypto.randomUUID() },
+      pem(ELEARNING.publicKey), { algorithm: 'HS256', issuer: 'iipea-elearning', audience: 'iipea-application-a-integration',
+        keyid: 'elearning-2026', expiresIn: 300 }),
+    'sans kid': jwt.sign({ scope: 'referentiel:read', jti: crypto.randomUUID() }, ELEARNING.privateKey,
+      { algorithm: 'RS256', issuer: 'iipea-elearning', audience: 'iipea-application-a-integration', expiresIn: 300 }),
+    'kid inconnu': jetonLibre({}, { expiresIn: 300, keyid: 'elearning-2025' }),
+    'sans jti': jwt.sign({ scope: 'referentiel:read' }, ELEARNING.privateKey, { algorithm: 'RS256', issuer: 'iipea-elearning',
+      audience: 'iipea-application-a-integration', keyid: 'elearning-2026', expiresIn: 300 }),
+    'expiré': jetonLibre({ iat: Math.floor(Date.now() / 1000) - 400, exp: Math.floor(Date.now() / 1000) - 100 }),
+  };
+  for (const [libelle, j] of Object.entries(cas)) {
+    const r = await appeler('/groupes', j);
+    assert.equal(r.statut, 401, libelle);
+    assert.match(r.entetes.get('content-type'), /application\/problem\+json/, libelle);
+  }
+  const absent = await appeler('/groupes', null);
+  assert.deepEqual([absent.statut, absent.corps.code], [401, 'JETON_ABSENT']);
+});
+
+test('contrat e-learning : scopes séparés par des espaces, chacun limité à ce qui est accordé', async () => {
+  const j = () => jeton('elearning', 'referentiel:read etudiants:read etudiants:contact');
+  assert.equal((await appeler('/groupes', j())).statut, 200);
+  assert.equal((await appeler('/maquettes', j())).statut, 200);
+  assert.equal((await appeler('/suppressions', j())).statut, 200);
+  assert.equal((await appeler('/appartenances', j())).statut, 200);
+  assert.equal((await appeler('/etudiants/contacts', j())).statut, 200);
+  // Un seul scope dans le jeton : les autres routes sont refusées (403), sans rien révéler.
+  const seul = await appeler('/etudiants', jeton('elearning', 'referentiel:read'));
+  assert.deepEqual([seul.statut, seul.corps.code], [403, 'SCOPE_INSUFFISANT']);
+  const contactsSansScope = await appeler('/etudiants/contacts', jeton('elearning', 'etudiants:read'));
+  assert.equal(contactsSansScope.statut, 403);
+});
+
+test('contrat e-learning : /etudiants (etudiants:read) n’expose ni e-mail ni téléphone', async () => {
+  const r = await appeler('/etudiants?limite=500', jeton('elearning', 'etudiants:read'));
+  assert.equal(r.statut, 200);
+  assert.ok(r.corps.elements.length > 0);
+  for (const e of r.corps.elements) {
+    for (const champ of ['email', 'email_personnel', 'telephone', 'contact_etudiant']) assert.equal(champ in e, false, champ);
+  }
+});
+
+test('/sante : jeton obligatoire (contrat A ↔ B), accepté pour l’e-learning sans scope particulier', async () => {
+  const sans = await appeler('/sante', null);
+  assert.deepEqual([sans.statut, sans.corps.code], [401, 'JETON_ABSENT']);
+  const avec = await appeler('/sante', jeton('elearning', 'referentiel:read'));
+  assert.equal(avec.statut, 200);
+  assert.equal(avec.corps.statut, 'disponible');
 });
 
 // --- GET /etudiants/contacts ------------------------------------------------------------------

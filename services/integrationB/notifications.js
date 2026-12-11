@@ -8,19 +8,20 @@
 //    POST JSON { id_evenement, type, emis_le, donnees } vers URL_NOTIFICATIONS_APPLICATION_B,
 //    `X-IIPEA-Signature: t=<horodatage Unix>,v1=<HMAC-SHA256 hexa de "<t>.<corps brut>">` avec
 //    SECRET_NOTIFICATIONS_APPLICATION_B. Accusé de B : 200 { id_evenement, statut: recue | deja_recue }.
-//  - E-learning (étape 4 du document de Christopher) : POST JSON { id, type, donnees } vers
-//    URL_NOTIFICATIONS_ELEARNING, en-têtes `X-IIPEA-Client: iipea-application-a`,
-//    `X-IIPEA-Horodatage: <secondes Unix>`, `X-IIPEA-Signature: sha256=<HMAC-SHA256 hexa de
-//    "<horodatage>.<corps brut>">` avec SECRET_NOTIFICATIONS_ELEARNING. Accusé : 202 reçu,
-//    200 déjà reçu (même id). Seul type émis : `etudiant.groupe_modifie` (les autres attendent
-//    le contrat de l'e-learning). Rien n'est mis en file pour l'e-learning tant que son URL
-//    n'est pas configurée.
+//  - E-learning (contrat-api-elearning.yaml v1.0.0, POST /evenements, sécurité `signatureHmac`) :
+//    POST JSON { id, type, donnees } vers URL_NOTIFICATIONS_ELEARNING, en-têtes
+//    `X-IIPEA-Client: iipea-application-a` et `X-IIPEA-Signature: t=<horodatage Unix>,v1=<hexa>`
+//    (même signature que pour B, avec SECRET_NOTIFICATIONS_ELEARNING). L'ancien format
+//    (`X-IIPEA-Horodatage` + `sha256=`), encore accepté par l'e-learning, n'est plus émis.
+//    Accusé : 202 { statut: recu }, 200 { statut: deja_recu } (même id). Seul type émis :
+//    `etudiant.groupe_modifie` (les autres n'ont ni nom ni format confirmés). Rien n'est mis en
+//    file pour l'e-learning tant que son URL n'est pas configurée.
 //  - Les secrets ne sont jamais journalisés. En production, seules les URL https sont admises.
 //    Une redirection n'est jamais suivie (la signature ne part que vers l'URL configurée).
 //  - Accusé de réception : réponse du destinataire conservée (`accuse_statut`, `accuse`,
 //    `accuse_le`) ; une réponse 2xx sans accusé reconnaissable est notée `sans_accuse`.
 //  - Reprise : tant que le destinataire ne répond pas 2xx, nouvel essai à 1 min, 5 min, 30 min,
-//    2 h, puis toutes les 6 h, pendant 3 jours ; un refus définitif (400, 404, 422) arrête la
+//    2 h, puis toutes les 6 h, pendant 3 jours ; un refus définitif (400, 404, 413, 422) arrête la
 //    reprise (`abandonnee`). `relancer()` remet en file une notification abandonnée.
 //  - Détecteur : relit les tables de A depuis le dernier passage (`integration_b_curseur`) et met
 //    en file `reference_modifiee` et `appartenance_modifiee` (B), `etudiant.groupe_modifie`
@@ -38,7 +39,7 @@ const DESTINATION_ELEARNING = 'iipea-elearning';
 const CLIENT_A = 'iipea-application-a';
 const DELAIS_MINUTES = [1, 5, 30, 120, 360];
 const DUREE_MAX_MS = 3 * 24 * 3600 * 1000;
-const REFUS_DEFINITIFS = new Set([400, 404, 422]);
+const REFUS_DEFINITIFS = new Set([400, 404, 413, 422]);
 /** Ressources signalées par `reference_modifiee` (l'appartenance a sa propre notification). */
 const RESSOURCES_SURVEILLEES = ['campus', 'annee_academique', 'semestre', 'ecole', 'departement',
   'filiere', 'niveau', 'classe', 'groupe', 'maquette', 'etudiant'];
@@ -47,14 +48,9 @@ const LOT_DETECTION = 500;
 const hmac = (secret, horodatage, corpsBrut) =>
   crypto.createHmac('sha256', secret).update(`${horodatage}.${corpsBrut}`).digest('hex');
 
-/** Signature du contrat A ↔ B : `t=<horodatage>,v1=<hexa>`. */
+/** Signature `t=<horodatage>,v1=<hexa>` : contrat A ↔ B et contrat de l'e-learning (même format). */
 function signer(corpsBrut, secret, horodatage = Math.floor(Date.now() / 1000)) {
   return `t=${horodatage},v1=${hmac(secret, horodatage, corpsBrut)}`;
-}
-
-/** Signature attendue par l'e-learning : `sha256=<hexa>`, horodatage dans son propre en-tête. */
-function signerElearning(corpsBrut, secret, horodatage = Math.floor(Date.now() / 1000)) {
-  return { horodatage: String(horodatage), signature: `sha256=${hmac(secret, horodatage, corpsBrut)}` };
 }
 
 /** Lit une réponse JSON bornée (accusé) ; null si absente, trop longue ou illisible. */
@@ -100,15 +96,15 @@ const DESTINATIONS = {
     optionnel: true,
     requete(ligne, secret) {
       const corps = JSON.stringify({ id: ligne.id_evenement, type: ligne.type, donnees: ligne.donnees });
-      const { horodatage, signature } = signerElearning(corps, secret);
-      return {
-        corps,
-        entetes: { 'X-IIPEA-Client': CLIENT_A, 'X-IIPEA-Horodatage': horodatage, 'X-IIPEA-Signature': signature },
-      };
+      // Le corps signé est envoyé tel quel (aucune re-sérialisation après la signature).
+      return { corps, entetes: { 'X-IIPEA-Client': CLIENT_A, 'X-IIPEA-Signature': signer(corps, secret) } };
     },
-    accuse(ligne, code) {
-      if (code === 202) return 'recue';
-      if (code === 200) return 'deja_recue';
+    accuse(ligne, code, json) {
+      // Contrat : 202 { statut: recu }, 200 { statut: deja_recu }. Un 2xx d'une autre forme
+      // (proxy, page d'erreur) n'est pas pris pour un accusé.
+      const statut = json && json.statut;
+      if (code === 202 && statut === 'recu') return 'recue';
+      if (code === 200 && statut === 'deja_recu') return 'deja_recue';
       return 'sans_accuse';
     },
   },
@@ -400,6 +396,6 @@ async function detecter({ depuis = null } = {}) {
 }
 
 module.exports = {
-  signer, signerElearning, enfiler, envoyerEnAttente, relancer, detecter, delaiSuivant, configuration,
+  signer, enfiler, envoyerEnAttente, relancer, detecter, delaiSuivant, configuration,
   RESSOURCES_SURVEILLEES, DESTINATIONS, DESTINATION_B, DESTINATION_ELEARNING, CLIENT_A,
 };
