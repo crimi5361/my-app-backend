@@ -1,6 +1,8 @@
 const db = require('../config/db.config');
 const { getEcoleScopeFromUser } = require('../services/ecoleScope.service');
 const { getSiteFromUser } = require('./filieres.controller');
+const notesBulletin = require('../services/integrationB/notesBulletin');
+const pvCloture = require('../services/pvCloture.service');
 
 // ============ CONFIGURATION REPÊCHAGE CRÉDITS ============
 const REPECHAGE_CREDITS_CONFIG = {
@@ -459,73 +461,84 @@ const appliquerRepechageAnnuelBTS = (uesS1, uesS2, typeTraitement, niveauLibelle
 
 // ============ FONCTIONS PRINCIPALES PV ============
 
+// ✅ Construction d'un PV de groupe (annuel si semestreId est null, sinon semestriel) — extraite
+// TELLE QUELLE des deux handlers ci-dessous, pour que la consultation (GET) et la clôture
+// (POST …/cloturer, qui verrouille les notes utilisées) calculent toujours exactement le même PV.
+// Retourne null si le groupe n'existe pas.
+const construirePVGroupe = async (groupeId, semestreId = null) => {
+    const groupeInfo = await _getGroupeInfo(groupeId);
+    if (!groupeInfo) return null;
+
+    const typeTraitement = determinerTypeTraitement(groupeInfo.type_filiere, groupeInfo.nom);
+    console.log(`📌 Type de traitement: ${typeTraitement}`);
+
+    const etudiants = await _getEtudiantsGroupe(groupeId);
+    console.log(`👨‍🎓 ${etudiants.length} étudiants trouvés`);
+
+    // ℹ️ Structure "représentative" du groupe, UNIQUEMENT pour l'affichage
+    // (nom de maquette, nombre d'UE) — ne sert plus au calcul des résultats.
+    const structureRepresentative = await getStructureAcademiqueFonction(groupeId, semestreId);
+    const totalCreditsAffiches = calculerTotalCreditsMaquette(structureRepresentative.ues);
+    console.log(`📊 Total crédits ${semestreId ? `semestre ${semestreId}` : 'maquette'} (info d'affichage): ${totalCreditsAffiches}`);
+
+    // ✅ Le calcul réel résout la maquette PAR ÉTUDIANT (sa propre filière/niveau)
+    const { resultatsEtudiants, etudiantsAReprendre } = await _calculerResultatsTousEtudiants(
+        etudiants, typeTraitement, semestreId, groupeInfo.nom
+    );
+
+    if (typeTraitement === 'professionnel') {
+        // ✅ Rang académique réel (classement par moyenne générale), calculé AVANT le tri
+        // d'affichage ci-dessous — le rang ne doit jamais dépendre de l'ordre d'affichage.
+        // Identique au calcul d'avant (position après tri par moyenne décroissante).
+        [...resultatsEtudiants]
+            .sort((a, b) => b.moyenne_generale - a.moyenne_generale)
+            .forEach((etudiant, index) => { etudiant.rang = index + 1; });
+
+        // ✅ PV filières professionnelles : ordre d'AFFICHAGE alphabétique (Nom puis Prénoms),
+        // plus pratique pour la consultation. Le N° de ligne suit cet ordre ; le RANG ci-dessus
+        // reste le classement académique réel, affiché séparément.
+        resultatsEtudiants.sort((a, b) => {
+            const nomA = (a.nom || '').toLowerCase();
+            const nomB = (b.nom || '').toLowerCase();
+            if (nomA < nomB) return -1;
+            if (nomA > nomB) return 1;
+            const prenomsA = (a.prenoms || '').toLowerCase();
+            const prenomsB = (b.prenoms || '').toLowerCase();
+            if (prenomsA < prenomsB) return -1;
+            if (prenomsA > prenomsB) return 1;
+            return 0;
+        });
+    }
+
+    // ✅ Inclure DÉROGÉ dans les admis
+    const admisCount = resultatsEtudiants.filter(e => e.decision === 'ADMIS' || e.decision === 'DÉROGÉ').length;
+
+    return {
+        success: true,
+        groupe: construireGroupeAffichage(groupeInfo),
+        maquette: { id: structureRepresentative.maquette_id, filiere: groupeInfo.filiere, sigle: groupeInfo.sigle, parcour: structureRepresentative.parcour },
+        type_filiere: groupeInfo.type_filiere,
+        type_traitement: typeTraitement,
+        ...(semestreId ? { semestre: { id: semestreId } } : {}),
+        etudiants: resultatsEtudiants,
+        etudiants_a_reprendre: etudiantsAReprendre,
+        date_generation: new Date().toISOString(),
+        statistiques: _buildStatistiques(etudiants.length, admisCount, resultatsEtudiants, etudiantsAReprendre, structureRepresentative.ues.length, totalCreditsAffiches),
+        // ✅ INTÉGRATION B : provenance des notes du PV et état de clôture (verrouillage).
+        provenance_notes: pvCloture.compterProvenance(resultatsEtudiants),
+        cloture: await pvCloture.lireCloture(db, groupeId, semestreId)
+    };
+};
+
 exports.genererPVByGroupe = async (req, res) => {
     try {
         const { groupeId } = req.params;
         console.log(`🎓 Génération PV pour groupe: ${groupeId}`);
-
-        const groupeInfo = await _getGroupeInfo(groupeId);
-        if (!groupeInfo) {
+        const pv = await construirePVGroupe(groupeId, null);
+        if (!pv) {
             return res.status(404).json({ success: false, error: `Groupe ${groupeId} non trouvé` });
         }
-
-        const typeTraitement = determinerTypeTraitement(groupeInfo.type_filiere, groupeInfo.nom);
-        console.log(`📌 Type de traitement: ${typeTraitement}`);
-
-        const etudiants = await _getEtudiantsGroupe(groupeId);
-        console.log(`👨‍🎓 ${etudiants.length} étudiants trouvés`);
-
-        // ℹ️ Structure "représentative" du groupe, UNIQUEMENT pour l'affichage
-        // (nom de maquette, nombre d'UE) — ne sert plus au calcul des résultats.
-        const structureRepresentative = await getStructureAcademiqueFonction(groupeId, null);
-        const totalCreditsMaquette = calculerTotalCreditsMaquette(structureRepresentative.ues);
-        console.log(`📚 ${structureRepresentative.ues.length} UE trouvées (info d'affichage)`);
-        console.log(`📊 Total crédits maquette (info d'affichage): ${totalCreditsMaquette}`);
-
-        // ✅ Le calcul réel résout la maquette PAR ÉTUDIANT (sa propre filière/niveau)
-        const { resultatsEtudiants, etudiantsAReprendre } = await _calculerResultatsTousEtudiants(
-            etudiants, typeTraitement, null, groupeInfo.nom
-        );
-
-        if (typeTraitement === 'professionnel') {
-            // ✅ Rang académique réel (classement par moyenne générale), calculé AVANT le tri
-            // d'affichage ci-dessous — le rang ne doit jamais dépendre de l'ordre d'affichage.
-            // Identique au calcul d'avant (position après tri par moyenne décroissante).
-            [...resultatsEtudiants]
-                .sort((a, b) => b.moyenne_generale - a.moyenne_generale)
-                .forEach((etudiant, index) => { etudiant.rang = index + 1; });
-
-            // ✅ PV filières professionnelles : ordre d'AFFICHAGE alphabétique (Nom puis Prénoms),
-            // plus pratique pour la consultation. Le N° de ligne suit cet ordre ; le RANG ci-dessus
-            // reste le classement académique réel, affiché séparément.
-            resultatsEtudiants.sort((a, b) => {
-                const nomA = (a.nom || '').toLowerCase();
-                const nomB = (b.nom || '').toLowerCase();
-                if (nomA < nomB) return -1;
-                if (nomA > nomB) return 1;
-                const prenomsA = (a.prenoms || '').toLowerCase();
-                const prenomsB = (b.prenoms || '').toLowerCase();
-                if (prenomsA < prenomsB) return -1;
-                if (prenomsA > prenomsB) return 1;
-                return 0;
-            });
-        }
-
-        // ✅ Inclure DÉROGÉ dans les admis
-        const admisCount = resultatsEtudiants.filter(e => e.decision === 'ADMIS' || e.decision === 'DÉROGÉ').length;
-
-        res.json({
-            success: true,
-            groupe: construireGroupeAffichage(groupeInfo),
-            maquette: { id: structureRepresentative.maquette_id, filiere: groupeInfo.filiere, sigle: groupeInfo.sigle, parcour: structureRepresentative.parcour },
-            type_filiere: groupeInfo.type_filiere,
-            type_traitement: typeTraitement,
-            etudiants: resultatsEtudiants,
-            etudiants_a_reprendre: etudiantsAReprendre,
-            date_generation: new Date().toISOString(),
-            statistiques: _buildStatistiques(etudiants.length, admisCount, resultatsEtudiants, etudiantsAReprendre, structureRepresentative.ues.length, totalCreditsMaquette)
-        });
-
+        res.json(pv);
     } catch (error) {
         console.error('❌ Erreur génération PV:', error.message);
         res.status(500).json({ success: false, error: 'Erreur lors de la génération du PV', details: error.message });
@@ -536,72 +549,38 @@ exports.genererPVBySemestre = async (req, res) => {
     try {
         const { groupeId, semestreId } = req.params;
         console.log(`🎓 Génération PV pour groupe: ${groupeId}, semestre: ${semestreId}`);
-
-        const groupeInfo = await _getGroupeInfo(groupeId);
-        if (!groupeInfo) {
+        const pv = await construirePVGroupe(groupeId, semestreId);
+        if (!pv) {
             return res.status(404).json({ success: false, error: `Groupe ${groupeId} non trouvé` });
         }
-
-        const typeTraitement = determinerTypeTraitement(groupeInfo.type_filiere, groupeInfo.nom);
-        console.log(`📌 Type de traitement: ${typeTraitement}`);
-
-        const etudiants = await _getEtudiantsGroupe(groupeId);
-        console.log(`👨‍🎓 ${etudiants.length} étudiants trouvés`);
-
-        // ℹ️ Info d'affichage uniquement
-        const structureRepresentative = await getStructureAcademiqueFonction(groupeId, semestreId);
-        const totalCreditsSemestre = calculerTotalCreditsMaquette(structureRepresentative.ues);
-        console.log(`📊 Total crédits semestre ${semestreId} (info d'affichage): ${totalCreditsSemestre}`);
-
-        // ✅ Calcul réel par étudiant
-        const { resultatsEtudiants, etudiantsAReprendre } = await _calculerResultatsTousEtudiants(
-            etudiants, typeTraitement, semestreId, groupeInfo.nom
-        );
-
-        if (typeTraitement === 'professionnel') {
-            // ✅ Rang académique réel (classement par moyenne générale), calculé AVANT le tri
-            // d'affichage ci-dessous — le rang ne doit jamais dépendre de l'ordre d'affichage.
-            // Identique au calcul d'avant (position après tri par moyenne décroissante).
-            [...resultatsEtudiants]
-                .sort((a, b) => b.moyenne_generale - a.moyenne_generale)
-                .forEach((etudiant, index) => { etudiant.rang = index + 1; });
-
-            // ✅ PV filières professionnelles : ordre d'AFFICHAGE alphabétique (Nom puis Prénoms),
-            // plus pratique pour la consultation. Le N° de ligne suit cet ordre ; le RANG ci-dessus
-            // reste le classement académique réel, affiché séparément.
-            resultatsEtudiants.sort((a, b) => {
-                const nomA = (a.nom || '').toLowerCase();
-                const nomB = (b.nom || '').toLowerCase();
-                if (nomA < nomB) return -1;
-                if (nomA > nomB) return 1;
-                const prenomsA = (a.prenoms || '').toLowerCase();
-                const prenomsB = (b.prenoms || '').toLowerCase();
-                if (prenomsA < prenomsB) return -1;
-                if (prenomsA > prenomsB) return 1;
-                return 0;
-            });
-        }
-
-        // ✅ Inclure DÉROGÉ dans les admis
-        const admisCount = resultatsEtudiants.filter(e => e.decision === 'ADMIS' || e.decision === 'DÉROGÉ').length;
-
         console.log('✅ PV semestre généré avec succès');
-        res.json({
-            success: true,
-            groupe: construireGroupeAffichage(groupeInfo),
-            maquette: { id: structureRepresentative.maquette_id, filiere: groupeInfo.filiere, sigle: groupeInfo.sigle, parcour: structureRepresentative.parcour },
-            type_filiere: groupeInfo.type_filiere,
-            type_traitement: typeTraitement,
-            semestre: { id: semestreId },
-            etudiants: resultatsEtudiants,
-            etudiants_a_reprendre: etudiantsAReprendre,
-            date_generation: new Date().toISOString(),
-            statistiques: _buildStatistiques(etudiants.length, admisCount, resultatsEtudiants, etudiantsAReprendre, structureRepresentative.ues.length, totalCreditsSemestre)
-        });
-
+        res.json(pv);
     } catch (error) {
         console.error('❌ Erreur génération PV semestre:', error.message);
         res.status(500).json({ success: false, error: 'Erreur lors de la génération du PV semestre', details: error.message });
+    }
+};
+
+// ✅ INTÉGRATION B — CLÔTURE DU PV : calcule le PV (même calcul que la consultation), le fige
+// (instantané + empreinte SHA-256) et VERROUILLE les notes utilisées, de A comme de B, en base
+// (déclencheurs de la migration 003) : plus aucune modification, même par requête SQL directe.
+// La consultation (GET) reste sans effet de bord : seul ce POST explicite verrouille.
+// Corps : { motif } (obligatoire, ex. référence de la délibération du jury).
+exports.cloturerPV = async (req, res) => {
+    const { groupeId, semestreId = null } = req.params;
+    try {
+        const resultat = await pvCloture.cloturer(db, {
+            groupeId: parseInt(groupeId, 10),
+            semestreId: semestreId === null ? null : parseInt(semestreId, 10),
+            motif: req.body && req.body.motif,
+            utilisateur: req.user,
+            construirePV: () => construirePVGroupe(groupeId, semestreId)
+        });
+        res.status(201).json({ success: true, ...resultat });
+    } catch (error) {
+        const statut = error.statut || 500;
+        if (statut >= 500) console.error('❌ Erreur clôture PV:', error.message);
+        res.status(statut).json({ success: false, code: error.statut ? error.code : 'ERREUR', error: error.message });
     }
 };
 
@@ -687,7 +666,7 @@ exports.calculerResultatsAnnuelsEtudiant = async (etudiantId, anneeAcademiqueId 
     // ✅ Résolution DIRECTE via la filière/niveau propre de l'étudiant (plus via son groupe)
     const structureAcademique = await getStructureAcademiqueParFiliereNiveau(etudiant.id_filiere, etudiant.niveau_id, null, parcourLibelle);
 
-    const notes = await getNotesEtudiantAvecDetailsFonction(etudiantId, structureAcademique.maquette_id);
+    const notes = await getNotesEtudiantAvecDetailsFonction(etudiantId, structureAcademique.maquette_id, etudiant.annee_academique_id);
 
     let uesAvecResultats = [];
     for (const ue of structureAcademique.ues) {
@@ -841,8 +820,12 @@ const _getEtudiantsGroupe = async (groupeId) => {
 /**
  * ✅ FONCTION BATCH : Récupère les notes de plusieurs étudiants en une seule requête
  * (utilisée par combo filière/niveau, pas par groupe entier)
+ *
+ * ✅ INTÉGRATION B : `anneeParEtudiant` (Map etudiant_id → annee_academique_id) ajoute les
+ * notes officielles validées dans l'ERP IIPEA (B), fusionnées par services/integrationB/notesBulletin
+ * (B prioritaire par composante, A inchangé pour toute matière sans note de B).
  */
-const getNotesPlusieursEtudiantsFonction = async (etudiantIds, maquetteId) => {
+const getNotesPlusieursEtudiantsFonction = async (etudiantIds, maquetteId, anneeParEtudiant = new Map()) => {
     if (!etudiantIds || etudiantIds.length === 0) return new Map();
 
     const query = `
@@ -861,9 +844,14 @@ const getNotesPlusieursEtudiantsFonction = async (etudiantIds, maquetteId) => {
         ORDER BY n.etudiant_id, mat.ue_id, mat.id, n.id
     `;
     const result = await db.query(query, [etudiantIds, maquetteId]);
+    const { lignes } = await _ajouterNotesOfficiellesB(
+        result.rows,
+        etudiantIds.map(id => ({ etudiantId: id, anneeId: anneeParEtudiant.get(id) || null })),
+        maquetteId
+    );
 
     const notesParEtudiant = new Map();
-    result.rows.forEach(row => {
+    lignes.forEach(row => {
         if (!notesParEtudiant.has(row.etudiant_id)) {
             notesParEtudiant.set(row.etudiant_id, []);
         }
@@ -934,7 +922,7 @@ const _calculerResultatsTousEtudiants = async (etudiants, typeTraitement, semest
 
         const semestreNumDemande = semestreId ? parseInt(semestreId, 10) : null;
 
-        const notes = await getNotesEtudiantAvecDetailsFonction(etudiant.id, structureAcademique.maquette_id);
+        const notes = await getNotesEtudiantAvecDetailsFonction(etudiant.id, structureAcademique.maquette_id, etudiant.annee_academique_id);
 
         // ✅ On calcule TOUJOURS les résultats des DEUX semestres, même si un seul est demandé à
         // l'affichage : le repêchage BTS ne peut être décidé qu'à partir de la moyenne ANNUELLE
@@ -1040,6 +1028,8 @@ const _calculerResultatsTousEtudiants = async (etudiants, typeTraitement, semest
             matricule_iipea: etudiant.matricule_iipea,
             nom: etudiant.nom,
             prenoms: etudiant.prenoms,
+            // ✅ INTÉGRATION B : année de la position utilisée (périmètre du verrou à la clôture).
+            annee_academique_id: etudiant.annee_academique_id ?? null,
             moyenne_generale: totaux.moyenneGenerale,
             credits_valides: totaux.creditsValides,
             credits_total: totaux.creditsTotal,
@@ -1409,11 +1399,11 @@ const calculerTotalCreditsMaquette = (ues) => {
 // récemment importée/corrigée qui l'emporte, de façon déterministe à chaque appel — avant ce
 // correctif, l'absence de ce tiebreaker rendait le résultat non déterministe en cas de doublon,
 // ce qui produisait des moyennes/crédits différents selon l'exécution pour un même étudiant.
-const getNotesEtudiantAvecDetailsFonction = async (etudiantId, maquetteId) => {
+const getNotesEtudiantAvecDetailsFonction = async (etudiantId, maquetteId, anneeAcademiqueId = null) => {
     const query = `
         SELECT
             n.id, n.note1, n.note2, n.partiel, n.moyenne, n.statut, n.coefficient,
-            n.enseignement_id,
+            n.enseignement_id, n.etudiant_id,
             e.matiere_id,
             mat.ue_id
         FROM note n
@@ -1426,7 +1416,24 @@ const getNotesEtudiantAvecDetailsFonction = async (etudiantId, maquetteId) => {
         ORDER BY mat.ue_id, mat.id, n.id
     `;
     const result = await db.query(query, [etudiantId, maquetteId]);
-    return result.rows;
+    const { lignes } = await _ajouterNotesOfficiellesB(
+        result.rows, [{ etudiantId, anneeId: anneeAcademiqueId }], maquetteId
+    );
+    return lignes;
+};
+
+// ✅ INTÉGRATION B — seconde source de notes : notes officielles validées dans l'ERP IIPEA (B),
+// pour l'année académique de chaque étudiant. Sans note de B, les lignes de A sont rendues
+// inchangées (bulletins historiques identiques). Les anomalies de correspondance (semestre,
+// doublon de composante, composante hors mode d'évaluation) sont journalisées, jamais masquées.
+const _ajouterNotesOfficiellesB = async (lignesA, couples, maquetteId) => {
+    const lignesB = await notesBulletin.lireNotesOfficielles(db, { couples, maquetteId });
+    const fusion = notesBulletin.fusionner(lignesA, lignesB);
+    if (fusion.anomalies.length > 0) {
+        console.warn(`⚠️ Notes officielles B (maquette ${maquetteId}) : ${fusion.anomalies.length} anomalie(s)`,
+            fusion.anomalies.map(a => `${a.code} étudiant ${a.etudiant_id} matière ${a.matiere_id}`).join(' ; '));
+    }
+    return fusion;
 };
 
 const calculerMoyenneCC = (note1, note2) => {
@@ -1543,10 +1550,26 @@ const calculerResultatsUEAvecDetailsFonction = async (ue, notes, typeTraitement)
     const notesUE = notes.filter(note => note.ue_id === ue.ue_id);
 
     const notesParMatiere = new Map();
+    // ✅ INTÉGRATION B : matière dont B n'a transmis que des motifs d'absence (ABS, ABJ…) — non
+    // notée (jamais 0 par défaut), le motif reste affiché.
+    const absencesParMatiere = new Map();
     notesUE.forEach(note => {
+        if (note.sans_valeur) {
+            absencesParMatiere.set(note.matiere_id, note);
+            return;
+        }
         const moyenneCC = calculerMoyenneCC(note.note1, note.note2);
         notesParMatiere.set(note.matiere_id, {
-            moyenne: parseFloat(note.moyenne) || 0,
+            // Ligne touchée par B : moyenne recalculée avec les règles de A ; sinon, moyenne
+            // enregistrée par A, comme avant.
+            moyenne: note.moyenne_a_recalculer
+                ? notesBulletin.calculerMoyenneNote(note.note1, note.note2, note.partiel, note.type_evaluation, typeTraitement)
+                : (parseFloat(note.moyenne) || 0),
+            source: note.source || 'A',
+            provenance: note.provenance || null,
+            motifs_absence: note.motifs_absence || null,
+            notes_b: note.notes_b || [],
+            note_a_id: note.note_a_id ?? null,
             coefficient: parseFloat(note.coefficient) || 1,
             statut: note.statut,
             enseignement_id: note.enseignement_id,
@@ -1559,6 +1582,7 @@ const calculerResultatsUEAvecDetailsFonction = async (ue, notes, typeTraitement)
 
     const matieresOriginales = ue.matieres.map(matiere => {
         const note = notesParMatiere.get(matiere.matiere_id);
+        const absence = note ? null : absencesParMatiere.get(matiere.matiere_id);
         const moyenne = note ? note.moyenne : 0;
         const valide = moyenne >= CIBLE;
         const estEliminatoire = note && moyenne < SEUIL_ELIMINATOIRE;
@@ -1584,7 +1608,14 @@ const calculerResultatsUEAvecDetailsFonction = async (ue, notes, typeTraitement)
                     note?.partiel ?? null,
                     typeTraitement
                 )
-                : null
+                : null,
+            // ✅ INTÉGRATION B — provenance (affichage, export, clôture du PV) : 'A' note historique
+            // MyIIPEA, 'B' note officielle validée dans l'ERP IIPEA, 'A+B' composantes des deux.
+            source_note: note ? note.source : (absence ? 'B' : null),
+            provenance_notes: note ? note.provenance : (absence ? absence.provenance : null),
+            motifs_absence: note ? note.motifs_absence : (absence ? absence.motifs_absence : null),
+            notes_b: note ? note.notes_b : (absence ? absence.notes_b : []),
+            note_a_id: note ? note.note_a_id : null
         };
     });
 
@@ -1871,65 +1902,12 @@ exports.afficherPVPage = async (req, res) => {
         const { groupeId, semestreId } = req.params;
         console.log(`🎓 Affichage page PV pour groupe: ${groupeId}, semestre: ${semestreId}`);
 
-        const groupeInfo = await _getGroupeInfo(groupeId);
-        if (!groupeInfo) {
+        // ✅ Même construction que l'API PV et la clôture (construirePVGroupe) : le PV imprimé
+        // affiche toujours exactement le PV calculé (notes A et B, état de clôture compris).
+        const pvData = await construirePVGroupe(groupeId, semestreId);
+        if (!pvData) {
             return res.status(404).render('error', { title: 'Erreur', message: `Groupe ${groupeId} non trouvé` });
         }
-
-        const typeTraitement = determinerTypeTraitement(groupeInfo.type_filiere, groupeInfo.nom);
-        console.log(`📌 Type de traitement: ${typeTraitement}`);
-
-        const etudiants = await _getEtudiantsGroupe(groupeId);
-
-        // ℹ️ Info d'affichage uniquement
-        const structureRepresentative = await getStructureAcademiqueFonction(groupeId, semestreId);
-        const totalCreditsSemestre = calculerTotalCreditsMaquette(structureRepresentative.ues);
-        console.log(`📊 Total crédits semestre ${semestreId} (info d'affichage): ${totalCreditsSemestre}`);
-
-        // ✅ Calcul réel par étudiant
-        const { resultatsEtudiants, etudiantsAReprendre } = await _calculerResultatsTousEtudiants(
-            etudiants, typeTraitement, semestreId, groupeInfo.nom
-        );
-
-        if (typeTraitement === 'professionnel') {
-            // ✅ Rang académique réel (classement par moyenne générale), calculé AVANT le tri
-            // d'affichage ci-dessous — le rang ne doit jamais dépendre de l'ordre d'affichage.
-            // Identique au calcul d'avant (position après tri par moyenne décroissante).
-            [...resultatsEtudiants]
-                .sort((a, b) => b.moyenne_generale - a.moyenne_generale)
-                .forEach((etudiant, index) => { etudiant.rang = index + 1; });
-
-            // ✅ PV filières professionnelles : ordre d'AFFICHAGE alphabétique (Nom puis Prénoms),
-            // plus pratique pour la consultation. Le N° de ligne suit cet ordre ; le RANG ci-dessus
-            // reste le classement académique réel, affiché séparément.
-            resultatsEtudiants.sort((a, b) => {
-                const nomA = (a.nom || '').toLowerCase();
-                const nomB = (b.nom || '').toLowerCase();
-                if (nomA < nomB) return -1;
-                if (nomA > nomB) return 1;
-                const prenomsA = (a.prenoms || '').toLowerCase();
-                const prenomsB = (b.prenoms || '').toLowerCase();
-                if (prenomsA < prenomsB) return -1;
-                if (prenomsA > prenomsB) return 1;
-                return 0;
-            });
-        }
-
-        // ✅ Inclure DÉROGÉ dans les admis
-        const admisCount = resultatsEtudiants.filter(e => e.decision === 'ADMIS' || e.decision === 'DÉROGÉ').length;
-
-        const pvData = {
-            success: true,
-            groupe: construireGroupeAffichage(groupeInfo),
-            maquette: { id: structureRepresentative.maquette_id, filiere: groupeInfo.filiere, sigle: groupeInfo.sigle, parcour: structureRepresentative.parcour },
-            type_filiere: groupeInfo.type_filiere,
-            type_traitement: typeTraitement,
-            semestre: { id: semestreId },
-            etudiants: resultatsEtudiants,
-            etudiants_a_reprendre: etudiantsAReprendre,
-            date_generation: new Date().toISOString(),
-            statistiques: _buildStatistiques(etudiants.length, admisCount, resultatsEtudiants, etudiantsAReprendre, structureRepresentative.ues.length, totalCreditsSemestre)
-        };
 
         res.render('pv', { title: 'Procès-Verbal', data: pvData });
 
@@ -2005,7 +1983,7 @@ exports.afficherBulletinByMatricule = async (req, res) => {
         console.log(`📚 Maquette S1: ${structureS1.ues.length} UE, S2: ${structureS2.ues.length} UE, Total fusionné: ${uesFusionnees.length} UE`);
 
         // ✅ Récupérer les notes avec la maquette complète
-        const notes = await getNotesEtudiantAvecDetailsFonction(etudiantComplet.id, structureAcademique.maquette_id);
+        const notes = await getNotesEtudiantAvecDetailsFonction(etudiantComplet.id, structureAcademique.maquette_id, etudiantComplet.annee_academique_id);
 
         let uesAvecResultats = [];
         for (const ue of structureAcademique.ues) {
@@ -2194,7 +2172,7 @@ const _calculerResultatEtudiantBulletin = async (etudiant, structureAcademique, 
         console.log(`📊 niveau_libelle: "${etudiant.niveau_libelle}"`);
     }
 
-    const notes = await getNotesEtudiantAvecDetailsFonction(etudiant.id, structureAcademique.maquette_id);
+    const notes = await getNotesEtudiantAvecDetailsFonction(etudiant.id, structureAcademique.maquette_id, etudiant.annee_academique_id);
 
     let uesAvecResultats = [];
     for (const ue of structureAcademique.ues) {
@@ -2352,7 +2330,7 @@ exports.afficherBulletinsMultiples = async (req, res) => {
                    e.groupe_id, e.niveau_id, e.id_filiere,
                    COALESCE(n.libelle, '') as niveau_libelle,
                    e.statut_paiement as statut_etudiant,
-                   e.curcus_id
+                   e.curcus_id, e.annee_academique_id
             FROM vue_position_academique e
             LEFT JOIN niveau n ON n.id = e.niveau_id
             WHERE e.groupe_id = $1
@@ -2506,7 +2484,7 @@ exports.getCompteursBulletinsGroupe = async (req, res) => {
                    e.groupe_id, e.niveau_id, e.id_filiere,
                    COALESCE(n.libelle, '') as niveau_libelle,
                    e.statut_paiement as statut_etudiant,
-                   e.curcus_id
+                   e.curcus_id, e.annee_academique_id
             FROM vue_position_academique e
             LEFT JOIN niveau n ON n.id = e.niveau_id
             WHERE e.groupe_id = $1
@@ -2655,7 +2633,10 @@ const traiterUnGroupe = async (groupeId, groupeData, typeTraitement, semestreId 
 
             // ✅ Batch des notes pour TOUS les étudiants de ce combo en une seule requête
             const etudiantIdsCombo = etudiantsCombo.map(e => e.id);
-            const notesParEtudiant = await getNotesPlusieursEtudiantsFonction(etudiantIdsCombo, structureAcademique.maquette_id);
+            const notesParEtudiant = await getNotesPlusieursEtudiantsFonction(
+                etudiantIdsCombo, structureAcademique.maquette_id,
+                new Map(etudiantsCombo.map(e => [e.id, e.annee_academique_id || null]))
+            );
 
             // ✅ PERF : cette boucle traite les notes déjà chargées en mémoire (aucun I/O par
             // étudiant), elle s'exécute donc comme un seul bloc synchrone continu sur toute la
@@ -2815,7 +2796,7 @@ exports.getStatsResultats = async (req, res) => {
             query = `
                 SELECT id, matricule_iipea, nom, prenoms, groupe_id, niveau_id, id_filiere, photo_url,
                        filiere_nom, filiere_sigle, type_filiere, niveau_libelle, groupe_nom,
-                       niveau_libelle_etudiant, statut_etudiant, curcus_id
+                       niveau_libelle_etudiant, statut_etudiant, curcus_id, annee_academique_id
                 FROM (
                     SELECT e.id, e.matricule_iipea, e.nom, e.prenoms, e.groupe_id, e.niveau_id, e.id_filiere,
                            e.photo_url,
@@ -2825,7 +2806,7 @@ exports.getStatsResultats = async (req, res) => {
                            g.nom as groupe_nom,
                            COALESCE(n.libelle, '') as niveau_libelle_etudiant,
                            e.statut_paiement as statut_etudiant,
-                           e.curcus_id, e.site_id
+                           e.curcus_id, e.site_id, e.annee_academique_id
                     FROM vue_position_academique e
                     LEFT JOIN filiere f ON f.id = e.id_filiere
                     LEFT JOIN typefiliere tf ON tf.id = f.type_filiere_id
@@ -2842,7 +2823,7 @@ exports.getStatsResultats = async (req, res) => {
             query = `
                 SELECT
                     e.id, e.matricule_iipea, e.nom, e.prenoms, e.groupe_id, e.niveau_id, e.id_filiere,
-                    e.photo_url, e.curcus_id,
+                    e.photo_url, e.curcus_id, e.annee_academique_id,
                     f.nom as filiere_nom, f.sigle as filiere_sigle,
                     tf.libelle as type_filiere,
                     n.libelle as niveau_libelle,
@@ -3077,7 +3058,8 @@ exports.getRecapFiliereNiveau = async (req, res) => {
             // qu'ils l'aient quittée depuis (position figée dans historique_inscription).
             query = `
                 SELECT id, groupe_id, niveau_id, id_filiere, filiere_nom, filiere_sigle,
-                       niveau_libelle, groupe_nom, niveau_libelle_etudiant, type_filiere, curcus_id
+                       niveau_libelle, groupe_nom, niveau_libelle_etudiant, type_filiere, curcus_id,
+                       annee_academique_id
                 FROM (
                     SELECT e.id, e.groupe_id, e.niveau_id, e.id_filiere,
                            f.nom as filiere_nom, f.sigle as filiere_sigle,
@@ -3085,7 +3067,7 @@ exports.getRecapFiliereNiveau = async (req, res) => {
                            g.nom as groupe_nom,
                            COALESCE(n.libelle, '') as niveau_libelle_etudiant,
                            tf.libelle as type_filiere,
-                           e.curcus_id, e.site_id
+                           e.curcus_id, e.site_id, e.annee_academique_id
                     FROM vue_position_academique e
                     LEFT JOIN filiere f ON f.id = e.id_filiere
                     LEFT JOIN typefiliere tf ON tf.id = f.type_filiere_id
@@ -3101,7 +3083,7 @@ exports.getRecapFiliereNiveau = async (req, res) => {
         } else {
             query = `
                 SELECT
-                    e.id, e.groupe_id, e.niveau_id, e.id_filiere, e.curcus_id,
+                    e.id, e.groupe_id, e.niveau_id, e.id_filiere, e.curcus_id, e.annee_academique_id,
                     f.nom as filiere_nom, f.sigle as filiere_sigle,
                     n.libelle as niveau_libelle,
                     g.nom as groupe_nom,

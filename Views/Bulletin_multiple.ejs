@@ -465,9 +465,53 @@
         
         .btn-print { background: #2c3e50; color: white; }
         .btn-close { background: #95a5a6; color: white; }
+        /* ✅ INTÉGRATION B — provenance des notes */
+        .provenance-b { font-size: 7px; font-weight: bold; color: #1f4e9c; margin-left: 2px; }
+        .motif-absence { font-size: 8px; color: #8a4b00; font-style: italic; }
+        .legende-provenance { font-size: 8px; color: #333; margin-top: 4px; }
     </style>
 </head>
 <body>
+<%
+    // ✅ INTÉGRATION B — provenance des notes : « B » = note officielle validée dans l'ERP IIPEA ;
+    // sans marque = note historique MyIIPEA. ABS/ABJ/DISP/NR = absence notifiée par B, jamais
+    // convertie en 0. Rien n'est affiché pour un document sans note de B (rendu historique inchangé).
+    var echapperProvenance = function (t) {
+        return String(t).replace(/[&<>"']/g, function (c) {
+            return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+        });
+    };
+    var LIBELLES_COMPOSANTES = { note1: 'Note 1', note2: 'Note 2', partiel: 'Exam' };
+    var marqueProvenance = function (m, composantes) {
+        if (!m || !m.provenance_notes) return '';
+        composantes = composantes || ['note1', 'note2', 'partiel'];
+        var deB = composantes.filter(function (c) { return m.provenance_notes[c] === 'B'; });
+        if (deB.length === 0) return '';
+        var versions = (m.notes_b || []).filter(function (n) { return composantes.indexOf(n.composante) !== -1; })
+            .map(function (n) { return LIBELLES_COMPOSANTES[n.composante] + ' v' + n.lot_version; });
+        var motifs = composantes.filter(function (c) { return m.motifs_absence && m.motifs_absence[c]; })
+            .map(function (c) { return LIBELLES_COMPOSANTES[c] + ' : ' + m.motifs_absence[c]; });
+        return '<sup class="provenance-b" title="Note officielle validée dans l\'ERP IIPEA (' +
+            echapperProvenance(versions.join(', ')) + ')">' + (m.source_note === 'A+B' ? 'A+B' : 'B') + '</sup>' +
+            (motifs.length ? ' <span class="motif-absence">(' + echapperProvenance(motifs.join(', ')) + ')</span>' : '');
+    };
+    var documentAvecNotesB = function (listeUes) {
+        return (listeUes || []).some(function (u) {
+            return (u.matieres || []).some(function (m) {
+                return m.provenance_notes && Object.keys(m.provenance_notes).some(function (c) { return m.provenance_notes[c] === 'B'; });
+            });
+        });
+    };
+    var absencesB = function (listeUes) {
+        var liste = [];
+        (listeUes || []).forEach(function (u) {
+            (u.matieres || []).forEach(function (m) {
+                if (!m.a_note && m.motifs_absence && Object.keys(m.motifs_absence).length > 0) liste.push(m);
+            });
+        });
+        return liste;
+    };
+%>
     <div class="no-print">
         <button class="btn-print" onclick="window.print()">🖨️ Imprimer tous les bulletins</button>
         <button class="btn-close" onclick="window.close()">❌ Fermer</button>
@@ -722,7 +766,7 @@
                         %>
                             <tr>
                                 <td>
-                                    <%= matiere.nom %>
+                                    <%= matiere.nom %><%- marqueProvenance(matiere) %>
                                 </td>
                                 <td><%= moyECUE !== null && moyECUE !== undefined ? moyECUE.toFixed(2) : '0.00' %></td>
                                 <td><%= matiere.coefficient || 0 %></td>
@@ -767,7 +811,7 @@
                                 const moyECUE = premierECUE.moyenne_affichage !== undefined ? premierECUE.moyenne_affichage : premierECUE.moyenne;
                             %>
                                 <td class="code-cell"><%= premierECUE.code_ecue || '-' %></td>
-                                <td><%= premierECUE.nom %></td>
+                                <td><%= premierECUE.nom %><%- marqueProvenance(premierECUE) %></td>
                                 <td><%= moyECUE !== null && moyECUE !== undefined ? moyECUE.toFixed(2) : '0.00' %></td>
                                 <td><%= premierECUE.coefficient || 0 %></td>
                             <% } else { %>
@@ -786,7 +830,7 @@
                         %>
                         <tr>
                             <td class="code-cell"><%= ecue.code_ecue || '-' %></td>
-                            <td><%= ecue.nom %></td>
+                            <td><%= ecue.nom %><%- marqueProvenance(ecue) %></td>
                             <td><%= moyECUE !== null && moyECUE !== undefined ? moyECUE.toFixed(2) : '0.00' %></td>
                             <td><%= ecue.coefficient || 0 %></td>
                         </tr>
@@ -799,6 +843,15 @@
                     <% } %>
                 </tbody>
             </table>
+        <% if (documentAvecNotesB(uesTableau)) { var _abs = absencesB(uesTableau); %>
+        <div class="legende-provenance">
+            <sup class="provenance-b">B</sup> Note officielle validée dans l'ERP IIPEA (A+B : complétée par une note historique MyIIPEA) — sans marque : note historique MyIIPEA.
+            ABS, ABJ, DISP, NR : absence notifiée par l'ERP IIPEA, non convertie en 0.
+            <% if (_abs.length > 0) { %>
+                Non noté(s) : <%= _abs.map(function (m) { return m.nom + ' (' + Object.keys(m.motifs_absence).map(function (c) { return LIBELLES_COMPOSANTES[c] + ' : ' + m.motifs_absence[c]; }).join(', ') + ')'; }).join(' ; ') %>.
+            <% } %>
+        </div>
+        <% } %>
         </div>
 
         <!-- ===== SECTION 4 : RÉCAPITULATIF ===== -->

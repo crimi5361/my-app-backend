@@ -3,6 +3,7 @@ const xlsx = require('xlsx');
 const path = require('path');
 const fs = require('fs');
 const db = require('../config/db.config');
+const pvCloture = require('../services/pvCloture.service');
 
 // ================= MIDDLEWARE POUR BYPASS BODY-PARSER POUR FORMDATA =================
 const disableBodyParserForFormData = (req, res, next) => {
@@ -1627,14 +1628,21 @@ exports.uploadNotes = async (req, res) => {
       }
     };
     
+    // ✅ INTÉGRATION B — notes verrouillées par un PV clôturé (migration 003) : refusées ligne par
+    // ligne avec un message explicite (l'import entier est alors annulé, comme pour toute erreur) ;
+    // la base les refuserait de toute façon (déclencheur note_verrou_pv). Sans migration 003 : aucun.
+    const etudiantsVerrouillesPV = await pvCloture.etudiantsVerrouilles(transactionClient, {
+      matiereId, sessionId: session.id, etudiantIds: etudiants.map(e => e.id)
+    });
+
     // Traiter chaque étudiant
     for (const studentData of studentsData) {
       try {
         console.log(`\n--- Ligne ${studentData.ligne} ---`);
         console.log(`  Recherche: "${studentData.matriculeIipea}"`);
-        
+
         const etudiant = findEtudiantByMatriculeIipea(etudiants, studentData.matriculeIipea);
-        
+
         if (!etudiant) {
           console.log(`❌ Non trouvé dans la base de données`);
           results.etudiantsNonTrouves.push({
@@ -1645,7 +1653,18 @@ exports.uploadNotes = async (req, res) => {
           });
           continue;
         }
-        
+
+        if (etudiantsVerrouillesPV.has(etudiant.id)) {
+          results.errors.push({
+            matriculeIipea: studentData.matriculeIipea,
+            nom: studentData.nom,
+            prenom: studentData.prenom,
+            ligne: studentData.ligne,
+            erreur: 'NOTE_VERROUILLEE : note utilisée par un PV clôturé — toute correction passe par la procédure officielle.'
+          });
+          continue;
+        }
+
         const noteValues = {
           note1: studentData.note_1,  // Peut être null
           note2: studentData.note_2,  // Peut être null

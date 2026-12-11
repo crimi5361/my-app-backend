@@ -23,6 +23,7 @@ const jwt = require('jsonwebtoken');
 const pool = require('../../config/db.config');
 const routeur = require('../../routes/integrationB.routes');
 const { codeNiveau } = require('../../services/integrationB/ressources');
+const { remettreDonneesFictives } = require('./outils');
 
 const SCOPES = 'referentiel:read etudiants:read affectations:write edt:write notes:write';
 let serveur;
@@ -63,6 +64,7 @@ async function tout(chemin) {
 }
 
 before(async () => {
+  await remettreDonneesFictives(pool);  // rejouable sans recréer la base
   const app = express();
   app.use(express.json());
   app.use('/api/integration/v1', routeur);
@@ -147,9 +149,13 @@ test('filière : univers et type de formation lus dans le type de filière', asy
 });
 
 test('étudiants : minimisation, matricule IIPEA obligatoire, statut d’inscription', async () => {
-  const etudiants = await tout('/etudiants');
+  // Les étudiants « PVT-… » créés (isolés) par bulletins_pv.test.js sont aussi exposés : seuls les
+  // DEMO sont comptés ici ; aucun étudiant sans matricule IIPEA ne doit l'être.
+  const tous = await tout('/etudiants');
+  assert.ok(tous.every((e) => typeof e.matricule_iipea === 'string' && e.matricule_iipea !== ''));
+  const etudiants = tous.filter((e) => e.matricule_iipea.startsWith('DEMO-'));
   assert.equal(etudiants.length, 5); // l'étudiant sans matricule IIPEA n'est pas exposé
-  for (const e of etudiants) {
+  for (const e of tous) {
     assert.deepEqual(Object.keys(e).sort(),
       ['actif', 'id', 'matricule_iipea', 'modifie_le', 'nom', 'prenoms', 'statut_inscription']);
   }

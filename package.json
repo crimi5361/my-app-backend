@@ -26,7 +26,10 @@
     "test": "echo \"Error: no test specified\" && exit 1",
     "dev": "node server.js",
     "start": "node server.js",
-    "test:integration-b": "node --test --test-concurrency=1 tests/integration_b/"
+    "test:integration-b": "node --test --test-concurrency=1 \"tests/integration_b/*.test.js\"",
+    "integration-b": "node scripts/integrationB.js",
+    "docs:integration-b": "node scripts/genererOpenApiIntegrationB.js",
+    "jeton:integration-b": "node scripts/jetonLocalIntegrationB.js"
   },
   "keywords": [],
   "author": "",

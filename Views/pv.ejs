@@ -627,9 +627,53 @@
                 display: block !important;
             }
         }
+        /* ✅ INTÉGRATION B — provenance des notes */
+        .provenance-b { font-size: 7px; font-weight: bold; color: #1f4e9c; margin-left: 2px; }
+        .motif-absence { font-size: 8px; color: #8a4b00; font-style: italic; }
+        .legende-provenance { font-size: 8px; color: #333; margin-top: 4px; }
     </style>
 </head>
 <body>
+<%
+    // ✅ INTÉGRATION B — provenance des notes : « B » = note officielle validée dans l'ERP IIPEA ;
+    // sans marque = note historique MyIIPEA. ABS/ABJ/DISP/NR = absence notifiée par B, jamais
+    // convertie en 0. Rien n'est affiché pour un document sans note de B (rendu historique inchangé).
+    var echapperProvenance = function (t) {
+        return String(t).replace(/[&<>"']/g, function (c) {
+            return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+        });
+    };
+    var LIBELLES_COMPOSANTES = { note1: 'Note 1', note2: 'Note 2', partiel: 'Exam' };
+    var marqueProvenance = function (m, composantes) {
+        if (!m || !m.provenance_notes) return '';
+        composantes = composantes || ['note1', 'note2', 'partiel'];
+        var deB = composantes.filter(function (c) { return m.provenance_notes[c] === 'B'; });
+        if (deB.length === 0) return '';
+        var versions = (m.notes_b || []).filter(function (n) { return composantes.indexOf(n.composante) !== -1; })
+            .map(function (n) { return LIBELLES_COMPOSANTES[n.composante] + ' v' + n.lot_version; });
+        var motifs = composantes.filter(function (c) { return m.motifs_absence && m.motifs_absence[c]; })
+            .map(function (c) { return LIBELLES_COMPOSANTES[c] + ' : ' + m.motifs_absence[c]; });
+        return '<sup class="provenance-b" title="Note officielle validée dans l\'ERP IIPEA (' +
+            echapperProvenance(versions.join(', ')) + ')">' + (m.source_note === 'A+B' ? 'A+B' : 'B') + '</sup>' +
+            (motifs.length ? ' <span class="motif-absence">(' + echapperProvenance(motifs.join(', ')) + ')</span>' : '');
+    };
+    var documentAvecNotesB = function (listeUes) {
+        return (listeUes || []).some(function (u) {
+            return (u.matieres || []).some(function (m) {
+                return m.provenance_notes && Object.keys(m.provenance_notes).some(function (c) { return m.provenance_notes[c] === 'B'; });
+            });
+        });
+    };
+    var absencesB = function (listeUes) {
+        var liste = [];
+        (listeUes || []).forEach(function (u) {
+            (u.matieres || []).forEach(function (m) {
+                if (!m.a_note && m.motifs_absence && Object.keys(m.motifs_absence).length > 0) liste.push(m);
+            });
+        });
+        return liste;
+    };
+%>
     <!-- Barre d'outils -->
     <div class="toolbar no-print">
         <div style="display: flex; gap: 10px;">
@@ -882,7 +926,7 @@
                                             </span>
                                         <% } else { %>
                                             <span style="color: #888; font-style: italic;">-</span>
-                                        <% } %>
+                                        <% } %><%- marqueProvenance(matiere, ['note1', 'note2']) %>
                                     </td>
                                     
                                     <!-- Colonne Examen -->
@@ -915,7 +959,7 @@
                                             </span>
                                         <% } else { %>
                                             <span style="color: #888; font-style: italic;">-</span>
-                                        <% } %>
+                                        <% } %><%- marqueProvenance(matiere, ['partiel']) %>
                                     </td>
                                 <% } else { %>
                                     <!-- Professionnelle: une seule note -->
@@ -951,7 +995,7 @@
                                             </span>
                                         <% } else { %>
                                             <span style="color: #888; font-style: italic;">-</span>
-                                        <% } %>
+                                        <% } %><%- marqueProvenance(matiere) %>
                                     </td>
                                 <% } %>
                                 <% } %>
@@ -1013,6 +1057,12 @@
                 <% } %>
                 
                 <span>Moy. = Moyenne UE</span>
+                <% if ((data.etudiants || []).some(function (e) { return documentAvecNotesB(e.ues); })) { %>
+                    <span><sup class="provenance-b">B</sup> = note officielle validée dans l'ERP IIPEA (A+B : complétée par une note historique MyIIPEA) ; sans marque = note historique MyIIPEA ; ABS/ABJ/DISP/NR = absence notifiée, non convertie en 0</span>
+                <% } %>
+                <% if (data.cloture) { %>
+                    <span style="font-weight: bold;">PV clôturé n° <%= data.cloture.id %> le <%= new Date(data.cloture.cloture_le).toLocaleDateString('fr-FR') %> — notes verrouillées (empreinte <%= String(data.cloture.empreinte).slice(0, 12) %>…)</span>
+                <% } %>
                 <span style="color: #006600;">Vert = ECUE validé (moyenne ≥ 10)</span>
                 <span style="color: #cc0000;">Rouge = ECUE non validé (moyenne < 10)</span>
                 <% if (data.type_traitement === 'universitaire') { %>

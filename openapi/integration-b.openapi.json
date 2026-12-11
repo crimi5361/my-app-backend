@@ -1,0 +1,3791 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "MyIIPEA — API d'intégration avec l'Application B",
+    "version": "0.2.0",
+    "description": "API **machine-à-machine** exposée par MyIIPEA (Application A, Node.js / Express, PostgreSQL) à\nl'**Application B** (ERP pédagogique IIPEA, Django). Elle est séparée des routes des écrans de A :\npréfixe unique `/api/integration/v1`, refus par défaut, aucun jeton d'utilisateur accepté.\n\nCette documentation décrit **ce que A implémente réellement** (version du contrat : 0.2.0).\nLe contrat de référence, plus large, est `docs/architecture/contrat-api-a-b.yaml` du dépôt de B.\n\n## Authentification\nChaque appel porte `Authorization: Bearer <jeton>`, un **JWT RS256 signé par B avec sa clé\nprivée** ; A le vérifie avec la clé publique de B, rangée dans sa configuration (A ne détient aucun\nsecret de B ; retirer la clé publique révoque B). Voir le schéma de sécurité `jetonApplicationB`.\n\n- En-tête du jeton : `alg: RS256`, `kid` (obligatoire : sélectionne la clé publique, rotation possible).\n- Revendications vérifiées : `iss = iipea-application-b`, `aud = iipea-application-a-integration`,\n  `exp`, `iat` et `jti` obligatoires, `scope` (liste séparée par des espaces).\n- **Un jeton ne sert qu'une fois** : A enregistre chaque `jti` jusqu'à son expiration et refuse un\n  rejeu (401 `JETON_REJOUE`). B signe donc un jeton par requête (durée prévue : 5 minutes).\n- Scopes : `referentiel:read`, `etudiants:read`, `assiduite:read` (lectures) ;\n  `affectations:write`, `notes:write`, `edt:write`, `supports:write`, `enseignants:write`,\n  `evaluations:write`, `servicefait:write` (événements). Le scope requis est indiqué sur chaque route\n  (extension `x-scope-requis`). `/sante` et `/evenements/{id_reception}` exigent seulement un jeton valide.\n\nExemple de charge utile (fictive) :\n```json\n{ \"iss\": \"iipea-application-b\", \"aud\": \"iipea-application-a-integration\",\n  \"iat\": 1793174400, \"exp\": 1793174700, \"jti\": \"4f9c2d1e-6b7a-4c3d-9e8f-0a1b2c3d4e5f\",\n  \"scope\": \"referentiel:read etudiants:read\" }\n```\n\n## Conventions\n- JSON UTF-8 ; dates `AAAA-MM-JJ` ; dates-heures ISO 8601 en UTC.\n- Identifiants : **UUID publics** de A (`uuid_public`), jamais ses clés internes.\n- **Minimisation** : aucun contact, mot de passe, donnée financière ni taux horaire n'est exposé.\n  Les étudiants sans matricule IIPEA ne sont pas exposés.\n- **Erreurs** : `application/problem+json` (RFC 9457) `{ title, status, code, reessayable }`.\n  `reessayable: true` : B peut retenter plus tard avec la même requête.\n  Exception : un corps JSON mal formé est refusé (400) par le serveur Express avant la route, au format\n  `{ \"success\": false, \"message\": … }`.\n- **Lectures paginées** : `limite` (1 à 500, 200 par défaut) et `curseur` opaque ; la réponse donne\n  `curseur_suivant` (`null` sur la dernière page). Tri stable (date de modification, identifiant).\n- **Lecture différentielle** : `modifie_depuis` renvoie les objets créés ou modifiés depuis cette date\n  (bornée incluse) ; les objets supprimés se lisent dans `/suppressions`. B rejoue avec un chevauchement.\n- **ETag** : chaque page renvoie un `ETag` ; renvoyé en `If-None-Match`, il donne 304 si la page n'a\n  pas changé.\n- **Filtres** : identifiants publics comparés à un champ de l'objet. Un filtre sans objet pour la\n  ressource renvoie une liste vide ; seuls les filtres utiles sont listés sur chaque route.\n- **Idempotence des événements** : en-tête `Idempotency-Key` (recommandé : `type:reference:version`).\n  Même clé et même contenu : l'accusé initial est renvoyé, sans nouvel effet. Même clé, contenu\n  différent : 409.\n- **Débit** : limiteur global des routes `/api/*` de A (réponse 429 au format `{ success, message }`).\n- Une route inconnue sous le préfixe répond 404 `INTROUVABLE` (sans authentification).\n\n## Notifications A → B (hors de cette API)\nA **émet** aussi des notifications vers B : `POST https://{hote-b}/integration/a/notifications/`,\nJSON `{ identifiant, type, … }`, signé par `X-IIPEA-Signature: t=<horodatage Unix>,v1=<HMAC-SHA256\nhexa de \"<t>.<corps brut>\">` avec un secret partagé. Types : `reference_modifiee`,\n`appartenance_modifiee`, `accuse_traitement`. Ce sont des routes **de B** : elles sont décrites\ndans le contrat (`webhooks`), pas ici.\n\n## Environnements\nCette page est servie par le serveur qui la publie ; le serveur « relatif » ci-dessous désigne donc\nl'instance consultée. La production (`https://myiipea.ci/api/integration/v1`) ne répondra qu'après le\ndéploiement de l'intégration et l'application de ses migrations.",
+    "contact": {
+      "name": "Équipe MyIIPEA (Application A)"
+    }
+  },
+  "servers": [
+    {
+      "url": "/api/integration/v1",
+      "description": "Instance qui publie cette documentation"
+    },
+    {
+      "url": "https://myiipea.ci/api/integration/v1",
+      "description": "Production (après déploiement de l'intégration)"
+    }
+  ],
+  "tags": [
+    {
+      "name": "Santé",
+      "description": "Disponibilité de l'API et version du contrat."
+    },
+    {
+      "name": "Référentiel académique",
+      "description": "Structure académique de A, en lecture (scope `referentiel:read`)."
+    },
+    {
+      "name": "Étudiants",
+      "description": "Étudiants et appartenances aux groupes, données minimisées (scope `etudiants:read`)."
+    },
+    {
+      "name": "Assiduité",
+      "description": "Résumé de présence lu dans l'application d'assiduité (scope `assiduite:read`)."
+    },
+    {
+      "name": "Événements B → A",
+      "description": "Réception idempotente des événements produits par B."
+    },
+    {
+      "name": "Accusés",
+      "description": "Suivi du traitement d'un événement reçu."
+    }
+  ],
+  "paths": {
+    "/sante": {
+      "get": {
+        "tags": [
+          "Santé"
+        ],
+        "summary": "État de l'API",
+        "description": "Vérifie que l'API répond et que le jeton de B est accepté. **Jeton valide requis**, aucun scope particulier. Aucun accès à la base hors contrôle du jeton.",
+        "operationId": "sante",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "API disponible.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Sante"
+                },
+                "example": {
+                  "statut": "disponible",
+                  "version_contrat": "0.2.0",
+                  "heure_serveur": "2026-10-27T08:00:00.000Z"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          }
+        }
+      }
+    },
+    "/annees-academiques": {
+      "get": {
+        "tags": [
+          "Référentiel académique"
+        ],
+        "summary": "Années académiques",
+        "description": "Années académiques de A, avec leur état sur chaque campus (en cours / terminée).\n\n**Scope requis : `referentiel:read`.**\n\nPagination par curseur, lecture différentielle (`modifie_depuis`) et `ETag` / `If-None-Match` : voir la description générale.",
+        "x-scope-requis": "referentiel:read",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limite"
+          },
+          {
+            "$ref": "#/components/parameters/Curseur"
+          },
+          {
+            "$ref": "#/components/parameters/ModifieDepuis"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Une page de résultats.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PageBase"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "elements": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/AnneeAcademique"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "example": {
+                  "elements": [
+                    {
+                      "id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e01",
+                      "code": "2026-2027",
+                      "libelle": "Année académique 2026-2027",
+                      "actif": true,
+                      "etats_par_campus": [
+                        {
+                          "campus_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e02",
+                          "etat": "en_cours",
+                          "ouverte_le": "2026-09-01T00:00:00Z",
+                          "fermee_le": null
+                        }
+                      ],
+                      "modifie_le": "2026-10-27T08:00:00.000000Z"
+                    }
+                  ],
+                  "curseur_suivant": null,
+                  "genere_le": "2026-10-27T08:00:05.123Z"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NonModifie"
+          },
+          "400": {
+            "$ref": "#/components/responses/RequeteInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "503": {
+            "$ref": "#/components/responses/Indisponible"
+          }
+        },
+        "operationId": "lire_annees_academiques"
+      }
+    },
+    "/semestres": {
+      "get": {
+        "tags": [
+          "Référentiel académique"
+        ],
+        "summary": "Semestres",
+        "description": "Semestres de A. A ne connaît pas les dates des semestres : `periodes` est toujours vide.\n\n**Scope requis : `referentiel:read`.**\n\nPagination par curseur, lecture différentielle (`modifie_depuis`) et `ETag` / `If-None-Match` : voir la description générale.",
+        "x-scope-requis": "referentiel:read",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limite"
+          },
+          {
+            "$ref": "#/components/parameters/Curseur"
+          },
+          {
+            "$ref": "#/components/parameters/ModifieDepuis"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Une page de résultats.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PageBase"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "elements": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Semestre"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "example": {
+                  "elements": [
+                    {
+                      "id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e15",
+                      "code": "S1",
+                      "libelle": "Semestre 1",
+                      "code_semestre": "S1",
+                      "periodes": [],
+                      "actif": true,
+                      "modifie_le": "2026-10-27T08:00:00.000000Z"
+                    }
+                  ],
+                  "curseur_suivant": null,
+                  "genere_le": "2026-10-27T08:00:05.123Z"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NonModifie"
+          },
+          "400": {
+            "$ref": "#/components/responses/RequeteInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "503": {
+            "$ref": "#/components/responses/Indisponible"
+          }
+        },
+        "operationId": "lire_semestres"
+      }
+    },
+    "/campus": {
+      "get": {
+        "tags": [
+          "Référentiel académique"
+        ],
+        "summary": "Campus",
+        "description": "Campus (sites) de A.\n\n**Scope requis : `referentiel:read`.**\n\nPagination par curseur, lecture différentielle (`modifie_depuis`) et `ETag` / `If-None-Match` : voir la description générale.",
+        "x-scope-requis": "referentiel:read",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limite"
+          },
+          {
+            "$ref": "#/components/parameters/Curseur"
+          },
+          {
+            "$ref": "#/components/parameters/ModifieDepuis"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Une page de résultats.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PageBase"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "elements": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Campus"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "example": {
+                  "elements": [
+                    {
+                      "id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e02",
+                      "code": null,
+                      "libelle": "Campus Démo",
+                      "ville": "Abidjan",
+                      "campus_parent_id": null,
+                      "actif": true,
+                      "modifie_le": "2026-10-27T08:00:00.000000Z"
+                    }
+                  ],
+                  "curseur_suivant": null,
+                  "genere_le": "2026-10-27T08:00:05.123Z"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NonModifie"
+          },
+          "400": {
+            "$ref": "#/components/responses/RequeteInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "503": {
+            "$ref": "#/components/responses/Indisponible"
+          }
+        },
+        "operationId": "lire_campus"
+      }
+    },
+    "/ecoles": {
+      "get": {
+        "tags": [
+          "Référentiel académique"
+        ],
+        "summary": "Écoles",
+        "description": "Écoles de A.\n\n**Scope requis : `referentiel:read`.**\n\nPagination par curseur, lecture différentielle (`modifie_depuis`) et `ETag` / `If-None-Match` : voir la description générale.",
+        "x-scope-requis": "referentiel:read",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limite"
+          },
+          {
+            "$ref": "#/components/parameters/Curseur"
+          },
+          {
+            "$ref": "#/components/parameters/ModifieDepuis"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Une page de résultats.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PageBase"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "elements": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Ecole"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "example": {
+                  "elements": [
+                    {
+                      "id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e03",
+                      "code": "EDM",
+                      "libelle": "École Démo",
+                      "actif": true,
+                      "modifie_le": "2026-10-27T08:00:00.000000Z"
+                    }
+                  ],
+                  "curseur_suivant": null,
+                  "genere_le": "2026-10-27T08:00:05.123Z"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NonModifie"
+          },
+          "400": {
+            "$ref": "#/components/responses/RequeteInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "503": {
+            "$ref": "#/components/responses/Indisponible"
+          }
+        },
+        "operationId": "lire_ecoles"
+      }
+    },
+    "/departements": {
+      "get": {
+        "tags": [
+          "Référentiel académique"
+        ],
+        "summary": "Départements",
+        "description": "Départements de A, rattachés à une école.\n\n**Scope requis : `referentiel:read`.**\n\nPagination par curseur, lecture différentielle (`modifie_depuis`) et `ETag` / `If-None-Match` : voir la description générale.",
+        "x-scope-requis": "referentiel:read",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limite"
+          },
+          {
+            "$ref": "#/components/parameters/Curseur"
+          },
+          {
+            "$ref": "#/components/parameters/ModifieDepuis"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Une page de résultats.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PageBase"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "elements": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Departement"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "example": {
+                  "elements": [
+                    {
+                      "id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e04",
+                      "code": "DSI",
+                      "libelle": "Département Démo",
+                      "ecole_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e03",
+                      "actif": true,
+                      "modifie_le": "2026-10-27T08:00:00.000000Z"
+                    }
+                  ],
+                  "curseur_suivant": null,
+                  "genere_le": "2026-10-27T08:00:05.123Z"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NonModifie"
+          },
+          "400": {
+            "$ref": "#/components/responses/RequeteInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "503": {
+            "$ref": "#/components/responses/Indisponible"
+          }
+        },
+        "operationId": "lire_departements"
+      }
+    },
+    "/filieres": {
+      "get": {
+        "tags": [
+          "Référentiel académique"
+        ],
+        "summary": "Filières",
+        "description": "Filières de A.\n\n**Scope requis : `referentiel:read`.**\n\nPagination par curseur, lecture différentielle (`modifie_depuis`) et `ETag` / `If-None-Match` : voir la description générale.",
+        "x-scope-requis": "referentiel:read",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limite"
+          },
+          {
+            "$ref": "#/components/parameters/Curseur"
+          },
+          {
+            "$ref": "#/components/parameters/ModifieDepuis"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Une page de résultats.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PageBase"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "elements": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Filiere"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "example": {
+                  "elements": [
+                    {
+                      "id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e05",
+                      "code": "SIC",
+                      "libelle": "Filière Démo",
+                      "departement_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e04",
+                      "filiere_mere_id": null,
+                      "univers": "grande_ecole",
+                      "type_formation": "initiale",
+                      "actif": true,
+                      "modifie_le": "2026-10-27T08:00:00.000000Z"
+                    }
+                  ],
+                  "curseur_suivant": null,
+                  "genere_le": "2026-10-27T08:00:05.123Z"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NonModifie"
+          },
+          "400": {
+            "$ref": "#/components/responses/RequeteInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "503": {
+            "$ref": "#/components/responses/Indisponible"
+          }
+        },
+        "operationId": "lire_filieres"
+      }
+    },
+    "/niveaux": {
+      "get": {
+        "tags": [
+          "Référentiel académique"
+        ],
+        "summary": "Niveaux",
+        "description": "Niveaux de A (une filière, une année, un campus), avec un code normalisé `code_niveau` calculé à partir du libellé.\n\n**Scope requis : `referentiel:read`.**\n\nPagination par curseur, lecture différentielle (`modifie_depuis`) et `ETag` / `If-None-Match` : voir la description générale.",
+        "x-scope-requis": "referentiel:read",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limite"
+          },
+          {
+            "$ref": "#/components/parameters/Curseur"
+          },
+          {
+            "$ref": "#/components/parameters/ModifieDepuis"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          },
+          {
+            "$ref": "#/components/parameters/FiltreFiliereId"
+          },
+          {
+            "$ref": "#/components/parameters/FiltreAnneeId"
+          },
+          {
+            "$ref": "#/components/parameters/FiltreCampusId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Une page de résultats.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PageBase"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "elements": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Niveau"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "example": {
+                  "elements": [
+                    {
+                      "id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e06",
+                      "code": null,
+                      "libelle": "LICENCE 1",
+                      "filiere_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e05",
+                      "annee_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e01",
+                      "campus_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e02",
+                      "ordre": 1,
+                      "niveau_suivant_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e07",
+                      "actif": true,
+                      "modifie_le": "2026-10-27T08:00:00.000000Z",
+                      "code_niveau": "L1"
+                    }
+                  ],
+                  "curseur_suivant": null,
+                  "genere_le": "2026-10-27T08:00:05.123Z"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NonModifie"
+          },
+          "400": {
+            "$ref": "#/components/responses/RequeteInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "503": {
+            "$ref": "#/components/responses/Indisponible"
+          }
+        },
+        "operationId": "lire_niveaux"
+      }
+    },
+    "/classes": {
+      "get": {
+        "tags": [
+          "Référentiel académique"
+        ],
+        "summary": "Classes",
+        "description": "Classes de A.\n\n**Scope requis : `referentiel:read`.**\n\nPagination par curseur, lecture différentielle (`modifie_depuis`) et `ETag` / `If-None-Match` : voir la description générale.",
+        "x-scope-requis": "referentiel:read",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limite"
+          },
+          {
+            "$ref": "#/components/parameters/Curseur"
+          },
+          {
+            "$ref": "#/components/parameters/ModifieDepuis"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          },
+          {
+            "$ref": "#/components/parameters/FiltreFiliereId"
+          },
+          {
+            "$ref": "#/components/parameters/FiltreAnneeId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Une page de résultats.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PageBase"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "elements": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Classe"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "example": {
+                  "elements": [
+                    {
+                      "id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e08",
+                      "code": null,
+                      "libelle": "SIC L1",
+                      "niveau_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e06",
+                      "filiere_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e05",
+                      "annee_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e01",
+                      "actif": true,
+                      "modifie_le": "2026-10-27T08:00:00.000000Z"
+                    }
+                  ],
+                  "curseur_suivant": null,
+                  "genere_le": "2026-10-27T08:00:05.123Z"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NonModifie"
+          },
+          "400": {
+            "$ref": "#/components/responses/RequeteInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "503": {
+            "$ref": "#/components/responses/Indisponible"
+          }
+        },
+        "operationId": "lire_classes"
+      }
+    },
+    "/groupes": {
+      "get": {
+        "tags": [
+          "Référentiel académique"
+        ],
+        "summary": "Groupes",
+        "description": "Groupes de A, rattachés à une classe.\n\n**Scope requis : `referentiel:read`.**\n\nPagination par curseur, lecture différentielle (`modifie_depuis`) et `ETag` / `If-None-Match` : voir la description générale.",
+        "x-scope-requis": "referentiel:read",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limite"
+          },
+          {
+            "$ref": "#/components/parameters/Curseur"
+          },
+          {
+            "$ref": "#/components/parameters/ModifieDepuis"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          },
+          {
+            "$ref": "#/components/parameters/FiltreClasseId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Une page de résultats.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PageBase"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "elements": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Groupe"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "example": {
+                  "elements": [
+                    {
+                      "id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e09",
+                      "code": null,
+                      "libelle": "SIC L1-A",
+                      "classe_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e08",
+                      "niveau_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e06",
+                      "capacite_max": 40,
+                      "principal": true,
+                      "actif": true,
+                      "modifie_le": "2026-10-27T08:00:00.000000Z"
+                    }
+                  ],
+                  "curseur_suivant": null,
+                  "genere_le": "2026-10-27T08:00:05.123Z"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NonModifie"
+          },
+          "400": {
+            "$ref": "#/components/responses/RequeteInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "503": {
+            "$ref": "#/components/responses/Indisponible"
+          }
+        },
+        "operationId": "lire_groupes"
+      }
+    },
+    "/groupes/{id}/effectif": {
+      "get": {
+        "tags": [
+          "Référentiel académique"
+        ],
+        "summary": "Effectif officiel d'un groupe",
+        "description": "Effectif calculé par A à l'instant de l'appel : étudiants au statut « Inscrit » rattachés au groupe. Non paginé, sans ETag.\n\n**Scope requis : `referentiel:read`.**",
+        "operationId": "lire_effectif_groupe",
+        "x-scope-requis": "referentiel:read",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "UUID public du groupe.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "example": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e09"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Effectif du groupe.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Effectif"
+                },
+                "example": {
+                  "groupe_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e09",
+                  "effectif": 32,
+                  "calcule_le": "2026-10-27T08:00:00.000Z",
+                  "regle": "Étudiants au statut « Inscrit » rattachés au groupe à la date de calcul"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Indisponible"
+          }
+        }
+      }
+    },
+    "/maquettes": {
+      "get": {
+        "tags": [
+          "Référentiel académique"
+        ],
+        "summary": "Maquettes",
+        "description": "Maquettes pédagogiques (UE, modules / ECUE, coefficients, crédits, volumes horaires). Les taux horaires des matières ne sont **jamais** transmis. `version` augmente à chaque modification de la maquette, de ses UE ou de ses matières.\n\n**Scope requis : `referentiel:read`.**\n\nPagination par curseur, lecture différentielle (`modifie_depuis`) et `ETag` / `If-None-Match` : voir la description générale.",
+        "x-scope-requis": "referentiel:read",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limite"
+          },
+          {
+            "$ref": "#/components/parameters/Curseur"
+          },
+          {
+            "$ref": "#/components/parameters/ModifieDepuis"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          },
+          {
+            "$ref": "#/components/parameters/FiltreFiliereId"
+          },
+          {
+            "$ref": "#/components/parameters/FiltreAnneeId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Une page de résultats.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PageBase"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "elements": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Maquette"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "example": {
+                  "elements": [
+                    {
+                      "id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e12",
+                      "code": null,
+                      "libelle": "Maquette SIC LICENCE 1 2026-2027",
+                      "version": 3,
+                      "filiere_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e05",
+                      "niveau_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e06",
+                      "annee_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e01",
+                      "parcours": null,
+                      "ues": [
+                        {
+                          "id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e13",
+                          "code": "UE101",
+                          "libelle": "UE Démo",
+                          "semestre": "S1",
+                          "modules": [
+                            {
+                              "id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e14",
+                              "code": "ECUE1011",
+                              "libelle": "Module Démo",
+                              "coefficient": 2,
+                              "credits": 3,
+                              "volume_cm_heures": 20,
+                              "volume_td_heures": 10,
+                              "volume_tp_heures": 0,
+                              "mode_evaluation": "note_1_note_2_partiel"
+                            }
+                          ]
+                        }
+                      ],
+                      "actif": true,
+                      "modifie_le": "2026-10-27T08:00:00.000000Z"
+                    }
+                  ],
+                  "curseur_suivant": null,
+                  "genere_le": "2026-10-27T08:00:05.123Z"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NonModifie"
+          },
+          "400": {
+            "$ref": "#/components/responses/RequeteInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "503": {
+            "$ref": "#/components/responses/Indisponible"
+          }
+        },
+        "operationId": "lire_maquettes"
+      }
+    },
+    "/suppressions": {
+      "get": {
+        "tags": [
+          "Référentiel académique"
+        ],
+        "summary": "Suppressions",
+        "description": "Journal des objets supprimés dans A (alimenté par déclencheur), pour que B ne perde jamais la trace d'un objet. Une suppression d'UE ou de matière apparaît comme une modification de la maquette (`/maquettes`), pas ici.\n\n**Scope requis : `referentiel:read`.**\n\nPagination par curseur, lecture différentielle (`modifie_depuis`) et `ETag` / `If-None-Match` : voir la description générale.",
+        "x-scope-requis": "referentiel:read",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limite"
+          },
+          {
+            "$ref": "#/components/parameters/Curseur"
+          },
+          {
+            "$ref": "#/components/parameters/ModifieDepuis"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          },
+          {
+            "$ref": "#/components/parameters/FiltreRessource"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Une page de résultats.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PageBase"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "elements": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Suppression"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "example": {
+                  "elements": [
+                    {
+                      "ressource": "groupe",
+                      "id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e09",
+                      "supprime_le": "2026-10-27T08:00:00.000000Z"
+                    }
+                  ],
+                  "curseur_suivant": null,
+                  "genere_le": "2026-10-27T08:00:05.123Z"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NonModifie"
+          },
+          "400": {
+            "$ref": "#/components/responses/RequeteInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "503": {
+            "$ref": "#/components/responses/Indisponible"
+          }
+        },
+        "operationId": "lire_suppressions"
+      }
+    },
+    "/etudiants": {
+      "get": {
+        "tags": [
+          "Étudiants"
+        ],
+        "summary": "Étudiants",
+        "description": "Étudiants de A, **données minimisées** : identifiant public, matricule IIPEA, nom, prénoms, statut d'inscription. Aucun contact, aucune donnée financière. Un étudiant sans matricule IIPEA n'est pas exposé. Données personnelles : usage réservé à l'Application B.\n\n**Scope requis : `etudiants:read`.**\n\nPagination par curseur, lecture différentielle (`modifie_depuis`) et `ETag` / `If-None-Match` : voir la description générale.",
+        "x-scope-requis": "etudiants:read",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limite"
+          },
+          {
+            "$ref": "#/components/parameters/Curseur"
+          },
+          {
+            "$ref": "#/components/parameters/ModifieDepuis"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          },
+          {
+            "$ref": "#/components/parameters/FiltreMatriculeIipea"
+          },
+          {
+            "$ref": "#/components/parameters/FiltreGroupeIdEtudiants"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Une page de résultats.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PageBase"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "elements": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Etudiant"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "example": {
+                  "elements": [
+                    {
+                      "id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e10",
+                      "matricule_iipea": "DEMO-2026-0001",
+                      "nom": "DEMO",
+                      "prenoms": "Étudiant Un",
+                      "statut_inscription": "inscrit",
+                      "actif": true,
+                      "modifie_le": "2026-10-27T08:00:00.000000Z"
+                    }
+                  ],
+                  "curseur_suivant": null,
+                  "genere_le": "2026-10-27T08:00:05.123Z"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NonModifie"
+          },
+          "400": {
+            "$ref": "#/components/responses/RequeteInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "503": {
+            "$ref": "#/components/responses/Indisponible"
+          }
+        },
+        "operationId": "lire_etudiants"
+      }
+    },
+    "/appartenances": {
+      "get": {
+        "tags": [
+          "Étudiants"
+        ],
+        "summary": "Appartenances aux groupes",
+        "description": "Historique daté des groupes de chaque étudiant (`date_fin` nulle : appartenance en cours).\n\n**Scope requis : `etudiants:read`.**\n\nPagination par curseur, lecture différentielle (`modifie_depuis`) et `ETag` / `If-None-Match` : voir la description générale.",
+        "x-scope-requis": "etudiants:read",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limite"
+          },
+          {
+            "$ref": "#/components/parameters/Curseur"
+          },
+          {
+            "$ref": "#/components/parameters/ModifieDepuis"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          },
+          {
+            "$ref": "#/components/parameters/FiltreEtudiantId"
+          },
+          {
+            "$ref": "#/components/parameters/FiltreGroupeId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Une page de résultats.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PageBase"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "elements": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/Appartenance"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "example": {
+                  "elements": [
+                    {
+                      "id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e11",
+                      "etudiant_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e10",
+                      "groupe_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e09",
+                      "date_debut": "2026-09-15",
+                      "date_fin": null,
+                      "actif": true,
+                      "modifie_le": "2026-10-27T08:00:00.000000Z"
+                    }
+                  ],
+                  "curseur_suivant": null,
+                  "genere_le": "2026-10-27T08:00:05.123Z"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NonModifie"
+          },
+          "400": {
+            "$ref": "#/components/responses/RequeteInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "503": {
+            "$ref": "#/components/responses/Indisponible"
+          }
+        },
+        "operationId": "lire_appartenances"
+      }
+    },
+    "/presences": {
+      "get": {
+        "tags": [
+          "Assiduité"
+        ],
+        "summary": "Résumé de présence par étudiant",
+        "description": "Lit **en lecture seule** les appels de l'application d'assiduité (EduCheck), qui partage la base de A, et renvoie un résumé par étudiant et par groupe sur la période.\n\n- seuls les appels soumis comptent ;\n- `taux_presence` = présences ÷ cours appelés × 100 (une décimale) ; les absences justifiées sont comptées à part ;\n- `retards` : non suivis par la source (toujours `null`) ;\n- tant que les tables de l'application d'assiduité n'existent pas : `source_disponible: false` et liste vide.\n\nNon paginé, sans ETag.\n\n**Scope requis : `assiduite:read`.**",
+        "operationId": "lire_presences",
+        "x-scope-requis": "assiduite:read",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "du",
+            "in": "query",
+            "required": true,
+            "description": "Début de période (inclus), `AAAA-MM-JJ`.",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            },
+            "example": "2026-10-01"
+          },
+          {
+            "name": "au",
+            "in": "query",
+            "required": true,
+            "description": "Fin de période (incluse), `AAAA-MM-JJ`.",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            },
+            "example": "2026-10-31"
+          },
+          {
+            "name": "groupe_id",
+            "in": "query",
+            "required": false,
+            "description": "UUID public du groupe. `groupe_id` ou `etudiant_id` est obligatoire (les deux peuvent être combinés).",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "etudiant_id",
+            "in": "query",
+            "required": false,
+            "description": "UUID public de l'étudiant.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Résumé de présence (ou source indisponible).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Presences"
+                },
+                "examples": {
+                  "disponible": {
+                    "summary": "Source disponible",
+                    "value": {
+                      "source_disponible": true,
+                      "elements": [
+                        {
+                          "etudiant_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e10",
+                          "matricule_iipea": "DEMO-2026-0001",
+                          "groupe_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e09",
+                          "du": "2026-10-01",
+                          "au": "2026-10-31",
+                          "cours_appeles": 20,
+                          "presences": 17,
+                          "absences_justifiees": 2,
+                          "absences_injustifiees": 1,
+                          "retards": null,
+                          "taux_presence": 85,
+                          "calcule_le": "2026-10-31T18:00:00.000Z"
+                        }
+                      ],
+                      "regle": "Appels soumis ; taux = présences ÷ cours appelés ; retards non suivis par la source",
+                      "genere_le": "2026-10-31T18:00:00.000Z"
+                    }
+                  },
+                  "indisponible": {
+                    "summary": "Application d'assiduité pas encore déployée",
+                    "value": {
+                      "source_disponible": false,
+                      "elements": [],
+                      "genere_le": "2026-10-31T18:00:00.000Z"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/RequeteInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "503": {
+            "$ref": "#/components/responses/Indisponible"
+          }
+        }
+      }
+    },
+    "/evenements/affectations-publiees": {
+      "post": {
+        "tags": [
+          "Événements B → A"
+        ],
+        "summary": "Recevoir une affectation publiée",
+        "description": "Affectation d'un enseignant de B à un module (matière), un groupe et une année de A. B est l'unique source des affectations. Intégrée immédiatement dans `integration_b_affectation` (version en vigueur) et `integration_b_affectation_version` (historique).\n\n- version supérieure à celle en vigueur : mise à jour ;\n- `donnees.active: false` : retrait (conservée, inactive, jamais supprimée) ;\n- version inférieure ou égale : accusé `rejete`, code `VERSION_OBSOLETE` ;\n- module, groupe ou année inconnus, ou module hors de la maquette du groupe : accusé `rejete` (`MODULE_INCONNU`, `GROUPE_INCONNU`, `AUTRE`).\n\n**Scope requis : `affectations:write`.** Type attendu dans le corps : `affectation_publiee`.",
+        "operationId": "recevoir_affectation_publiee",
+        "x-scope-requis": "affectations:write",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvenementAffectationPubliee"
+              },
+              "example": {
+                "identifiant": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c01",
+                "type": "affectation_publiee",
+                "version": 2,
+                "horodatage": "2026-10-27T08:00:00Z",
+                "auteur": {
+                  "reference": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c03",
+                  "nom_affiche": "Coordonnateur Démo"
+                },
+                "validateur": {
+                  "reference": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c04",
+                  "nom_affiche": "Responsable RH Démo"
+                },
+                "donnees": {
+                  "affectation_reference": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c05",
+                  "enseignant": {
+                    "reference": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c02",
+                    "nom_affiche": "Enseignant Démo"
+                  },
+                  "module_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e14",
+                  "groupe_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e09",
+                  "annee_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e01",
+                  "semestre": "S1",
+                  "active": true
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Événement traité (ou rejeu d'un événement déjà traité : l'accusé initial est renvoyé, sans nouvel effet). Statut `integre`, `rejete` ou `rejete_partiellement`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accuse"
+                },
+                "examples": {
+                  "integre": {
+                    "summary": "Intégré",
+                    "value": {
+                      "id_reception": "7d1e9a40-2b6c-4e3f-8a1d-5c6b7a8f9e01",
+                      "cle_idempotence": "affectation_publiee:9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c05:2",
+                      "statut": "integre",
+                      "recu_le": "2026-10-27T08:00:01.000Z",
+                      "traite_le": "2026-10-27T08:00:01.250Z",
+                      "rejets": []
+                    }
+                  },
+                  "rejete_partiellement": {
+                    "summary": "Rejeté partiellement (une ligne refusée)",
+                    "value": {
+                      "id_reception": "7d1e9a40-2b6c-4e3f-8a1d-5c6b7a8f9e01",
+                      "cle_idempotence": "affectation_publiee:9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c05:2",
+                      "statut": "rejete_partiellement",
+                      "recu_le": "2026-10-27T08:00:01.000Z",
+                      "traite_le": "2026-10-27T08:00:01.250Z",
+                      "rejets": [
+                        {
+                          "ligne": "DEMO-2026-0002",
+                          "code": "VALEUR_HORS_BAREME",
+                          "message": "Note supérieure au barème (20)."
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Événement enregistré, statut `recu` (pas encore intégré, ou type sans traitement).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accuse"
+                },
+                "example": {
+                  "id_reception": "7d1e9a40-2b6c-4e3f-8a1d-5c6b7a8f9e01",
+                  "cle_idempotence": "affectation_publiee:9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c05:2",
+                  "statut": "recu",
+                  "recu_le": "2026-10-27T08:00:01.000Z",
+                  "traite_le": null,
+                  "rejets": []
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/EvenementInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "409": {
+            "$ref": "#/components/responses/CleDejaUtilisee"
+          },
+          "503": {
+            "$ref": "#/components/responses/IntegrationIndisponible"
+          }
+        }
+      }
+    },
+    "/evenements/notes-validees": {
+      "post": {
+        "tags": [
+          "Événements B → A"
+        ],
+        "summary": "Recevoir un lot de notes validé",
+        "description": "Lot de notes visé par l'autorité académique de B, pour une composante (`note1`, `note2`, `partiel`) d'un module, d'un groupe et d'une année. Intégré immédiatement dans `integration_b_lot_notes` / `integration_b_note`.\n\n- lot entier rejeté si aucune affectation **active** du même enseignant n'a été publiée sur ce module, ce groupe et cette année (`AFFECTATION_INCONNUE`), si le semestre diffère de celui de l'affectation (`AUTRE`) ou si la version est obsolète (`VERSION_OBSOLETE`) ;\n- refus **ligne par ligne** (les autres lignes sont intégrées, accusé `rejete_partiellement`) : `MATRICULE_INCONNU`, `ETUDIANT_HORS_GROUPE`, `VALEUR_HORS_BAREME`, `NOTE_VERROUILLEE` (note verrouillée par A ou couverte par un PV clôturé) ;\n- chaque version est conservée ; la plus récente acceptée devient « officielle ».\n\nAucune moyenne n'est envoyée par B : A la recalcule avec ses propres règles.\n\n**Scope requis : `notes:write`.** Type attendu dans le corps : `notes_validees`.",
+        "operationId": "recevoir_notes_validees",
+        "x-scope-requis": "notes:write",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvenementNotesValidees"
+              },
+              "example": {
+                "identifiant": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c01",
+                "type": "notes_validees",
+                "version": 1,
+                "horodatage": "2026-12-01T10:00:00Z",
+                "auteur": {
+                  "reference": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c02",
+                  "nom_affiche": "Enseignant Démo"
+                },
+                "validateur": {
+                  "reference": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c04",
+                  "nom_affiche": "Autorité académique Démo"
+                },
+                "donnees": {
+                  "lot": {
+                    "reference": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c06",
+                    "version": 1,
+                    "version_remplacee": null
+                  },
+                  "evaluation": {
+                    "module_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e14",
+                    "groupe_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e09",
+                    "annee_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e01",
+                    "semestre": "S1",
+                    "session_id": null,
+                    "composante": "partiel",
+                    "bareme": 20
+                  },
+                  "enseignant_reference": "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c02",
+                  "valide_le": "2026-12-01T09:55:00Z",
+                  "lignes": [
+                    {
+                      "matricule_iipea": "DEMO-2026-0001",
+                      "etudiant_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e10",
+                      "valeur": 14.5,
+                      "motif_absence": null
+                    },
+                    {
+                      "matricule_iipea": "DEMO-2026-0002",
+                      "etudiant_id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e16",
+                      "valeur": null,
+                      "motif_absence": "ABJ"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Événement traité (ou rejeu d'un événement déjà traité : l'accusé initial est renvoyé, sans nouvel effet). Statut `integre`, `rejete` ou `rejete_partiellement`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accuse"
+                },
+                "examples": {
+                  "integre": {
+                    "summary": "Intégré",
+                    "value": {
+                      "id_reception": "7d1e9a40-2b6c-4e3f-8a1d-5c6b7a8f9e01",
+                      "cle_idempotence": "affectation_publiee:9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c05:2",
+                      "statut": "integre",
+                      "recu_le": "2026-10-27T08:00:01.000Z",
+                      "traite_le": "2026-10-27T08:00:01.250Z",
+                      "rejets": []
+                    }
+                  },
+                  "rejete_partiellement": {
+                    "summary": "Rejeté partiellement (une ligne refusée)",
+                    "value": {
+                      "id_reception": "7d1e9a40-2b6c-4e3f-8a1d-5c6b7a8f9e01",
+                      "cle_idempotence": "affectation_publiee:9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c05:2",
+                      "statut": "rejete_partiellement",
+                      "recu_le": "2026-10-27T08:00:01.000Z",
+                      "traite_le": "2026-10-27T08:00:01.250Z",
+                      "rejets": [
+                        {
+                          "ligne": "DEMO-2026-0002",
+                          "code": "VALEUR_HORS_BAREME",
+                          "message": "Note supérieure au barème (20)."
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Événement enregistré, statut `recu` (pas encore intégré, ou type sans traitement).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accuse"
+                },
+                "example": {
+                  "id_reception": "7d1e9a40-2b6c-4e3f-8a1d-5c6b7a8f9e01",
+                  "cle_idempotence": "affectation_publiee:9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c05:2",
+                  "statut": "recu",
+                  "recu_le": "2026-10-27T08:00:01.000Z",
+                  "traite_le": null,
+                  "rejets": []
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/EvenementInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "409": {
+            "$ref": "#/components/responses/CleDejaUtilisee"
+          },
+          "503": {
+            "$ref": "#/components/responses/IntegrationIndisponible"
+          }
+        }
+      }
+    },
+    "/evenements/edt-publie": {
+      "post": {
+        "tags": [
+          "Événements B → A"
+        ],
+        "summary": "Recevoir un emploi du temps publié",
+        "description": "Événement `edt_publie`. **Enregistré mais pas encore intégré par A** dans cette version : A contrôle seulement que le corps est un objet JSON dont `type` vaut `edt_publie`, l'enregistre (statut `recu`) et répond 202. Le contenu de `donnees` suit le contrat d'intégration v0.2 de B ; A ne le valide pas encore. B peut relire l'accusé par `GET /evenements/{id_reception}`.\n\n**Scope requis : `edt:write`.** Type attendu dans le corps : `edt_publie`.",
+        "operationId": "recevoir_edt_publie",
+        "x-scope-requis": "edt:write",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvenementNonIntegre"
+              },
+              "example": {
+                "type": "edt_publie"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Événement enregistré, statut `recu` (pas encore intégré, ou type sans traitement).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accuse"
+                },
+                "example": {
+                  "id_reception": "7d1e9a40-2b6c-4e3f-8a1d-5c6b7a8f9e01",
+                  "cle_idempotence": "affectation_publiee:9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c05:2",
+                  "statut": "recu",
+                  "recu_le": "2026-10-27T08:00:01.000Z",
+                  "traite_le": null,
+                  "rejets": []
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/EvenementInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "409": {
+            "$ref": "#/components/responses/CleDejaUtilisee"
+          },
+          "503": {
+            "$ref": "#/components/responses/IntegrationIndisponible"
+          }
+        }
+      }
+    },
+    "/evenements/supports-publies": {
+      "post": {
+        "tags": [
+          "Événements B → A"
+        ],
+        "summary": "Recevoir un support de cours publié",
+        "description": "Événement `support_publie`. **Enregistré mais pas encore intégré par A** dans cette version : A contrôle seulement que le corps est un objet JSON dont `type` vaut `support_publie`, l'enregistre (statut `recu`) et répond 202. Le contenu de `donnees` suit le contrat d'intégration v0.2 de B ; A ne le valide pas encore. B peut relire l'accusé par `GET /evenements/{id_reception}`.\n\n**Scope requis : `supports:write`.** Type attendu dans le corps : `support_publie`.",
+        "operationId": "recevoir_support_publie",
+        "x-scope-requis": "supports:write",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvenementNonIntegre"
+              },
+              "example": {
+                "type": "support_publie"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Événement enregistré, statut `recu` (pas encore intégré, ou type sans traitement).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accuse"
+                },
+                "example": {
+                  "id_reception": "7d1e9a40-2b6c-4e3f-8a1d-5c6b7a8f9e01",
+                  "cle_idempotence": "affectation_publiee:9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c05:2",
+                  "statut": "recu",
+                  "recu_le": "2026-10-27T08:00:01.000Z",
+                  "traite_le": null,
+                  "rejets": []
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/EvenementInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "409": {
+            "$ref": "#/components/responses/CleDejaUtilisee"
+          },
+          "503": {
+            "$ref": "#/components/responses/IntegrationIndisponible"
+          }
+        }
+      }
+    },
+    "/evenements/fiches-enseignants": {
+      "post": {
+        "tags": [
+          "Événements B → A"
+        ],
+        "summary": "Recevoir une fiche enseignant",
+        "description": "Événement `fiche_enseignant`. **Enregistré mais pas encore intégré par A** dans cette version : A contrôle seulement que le corps est un objet JSON dont `type` vaut `fiche_enseignant`, l'enregistre (statut `recu`) et répond 202. Le contenu de `donnees` suit le contrat d'intégration v0.2 de B ; A ne le valide pas encore. B peut relire l'accusé par `GET /evenements/{id_reception}`.\n\n**Scope requis : `enseignants:write`.** Type attendu dans le corps : `fiche_enseignant`.",
+        "operationId": "recevoir_fiche_enseignant",
+        "x-scope-requis": "enseignants:write",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvenementNonIntegre"
+              },
+              "example": {
+                "type": "fiche_enseignant"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Événement enregistré, statut `recu` (pas encore intégré, ou type sans traitement).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accuse"
+                },
+                "example": {
+                  "id_reception": "7d1e9a40-2b6c-4e3f-8a1d-5c6b7a8f9e01",
+                  "cle_idempotence": "affectation_publiee:9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c05:2",
+                  "statut": "recu",
+                  "recu_le": "2026-10-27T08:00:01.000Z",
+                  "traite_le": null,
+                  "rejets": []
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/EvenementInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "409": {
+            "$ref": "#/components/responses/CleDejaUtilisee"
+          },
+          "503": {
+            "$ref": "#/components/responses/IntegrationIndisponible"
+          }
+        }
+      }
+    },
+    "/evenements/campagnes-evaluation": {
+      "post": {
+        "tags": [
+          "Événements B → A"
+        ],
+        "summary": "Recevoir une campagne d'évaluation",
+        "description": "Événement `campagne_evaluation`. **Enregistré mais pas encore intégré par A** dans cette version : A contrôle seulement que le corps est un objet JSON dont `type` vaut `campagne_evaluation`, l'enregistre (statut `recu`) et répond 202. Le contenu de `donnees` suit le contrat d'intégration v0.2 de B ; A ne le valide pas encore. B peut relire l'accusé par `GET /evenements/{id_reception}`.\n\n**Scope requis : `evaluations:write`.** Type attendu dans le corps : `campagne_evaluation`.",
+        "operationId": "recevoir_campagne_evaluation",
+        "x-scope-requis": "evaluations:write",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvenementNonIntegre"
+              },
+              "example": {
+                "type": "campagne_evaluation"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Événement enregistré, statut `recu` (pas encore intégré, ou type sans traitement).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accuse"
+                },
+                "example": {
+                  "id_reception": "7d1e9a40-2b6c-4e3f-8a1d-5c6b7a8f9e01",
+                  "cle_idempotence": "affectation_publiee:9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c05:2",
+                  "statut": "recu",
+                  "recu_le": "2026-10-27T08:00:01.000Z",
+                  "traite_le": null,
+                  "rejets": []
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/EvenementInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "409": {
+            "$ref": "#/components/responses/CleDejaUtilisee"
+          },
+          "503": {
+            "$ref": "#/components/responses/IntegrationIndisponible"
+          }
+        }
+      }
+    },
+    "/evenements/service-fait-valide": {
+      "post": {
+        "tags": [
+          "Événements B → A"
+        ],
+        "summary": "Recevoir un service fait validé",
+        "description": "Événement `service_fait_valide`. **Enregistré mais pas encore intégré par A** dans cette version : A contrôle seulement que le corps est un objet JSON dont `type` vaut `service_fait_valide`, l'enregistre (statut `recu`) et répond 202. Le contenu de `donnees` suit le contrat d'intégration v0.2 de B ; A ne le valide pas encore. B peut relire l'accusé par `GET /evenements/{id_reception}`.\n\n**Scope requis : `servicefait:write`.** Type attendu dans le corps : `service_fait_valide`.",
+        "operationId": "recevoir_service_fait_valide",
+        "x-scope-requis": "servicefait:write",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvenementNonIntegre"
+              },
+              "example": {
+                "type": "service_fait_valide"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Événement enregistré, statut `recu` (pas encore intégré, ou type sans traitement).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accuse"
+                },
+                "example": {
+                  "id_reception": "7d1e9a40-2b6c-4e3f-8a1d-5c6b7a8f9e01",
+                  "cle_idempotence": "affectation_publiee:9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c05:2",
+                  "statut": "recu",
+                  "recu_le": "2026-10-27T08:00:01.000Z",
+                  "traite_le": null,
+                  "rejets": []
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/EvenementInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "409": {
+            "$ref": "#/components/responses/CleDejaUtilisee"
+          },
+          "503": {
+            "$ref": "#/components/responses/IntegrationIndisponible"
+          }
+        }
+      }
+    },
+    "/evenements/{id_reception}": {
+      "get": {
+        "tags": [
+          "Accusés"
+        ],
+        "summary": "Accusé de réception d'un événement",
+        "description": "Relit l'accusé d'un événement reçu (identifiant `id_reception` renvoyé à la réception). **Jeton valide requis**, aucun scope particulier.",
+        "operationId": "lire_accuse",
+        "security": [
+          {
+            "jetonApplicationB": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id_reception",
+            "in": "path",
+            "required": true,
+            "description": "Identifiant de réception attribué par A.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "example": "7d1e9a40-2b6c-4e3f-8a1d-5c6b7a8f9e01"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Accusé.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accuse"
+                },
+                "example": {
+                  "id_reception": "7d1e9a40-2b6c-4e3f-8a1d-5c6b7a8f9e01",
+                  "cle_idempotence": "affectation_publiee:9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c05:2",
+                  "statut": "integre",
+                  "recu_le": "2026-10-27T08:00:01.000Z",
+                  "traite_le": "2026-10-27T08:00:01.250Z",
+                  "rejets": []
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "404": {
+            "$ref": "#/components/responses/Introuvable"
+          },
+          "503": {
+            "$ref": "#/components/responses/Indisponible"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "jetonApplicationB": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT",
+        "description": "JWT RS256 signé par l'Application B avec sa clé privée, à usage unique. En-tête : `kid` obligatoire. Revendications : `iss` = `iipea-application-b`, `aud` = `iipea-application-a-integration`, `iat`, `exp`, `jti` (unique) et `scope`. Un jeton déjà présenté est refusé (`JETON_REJOUE`) : dans « Try it out », coller un jeton neuf pour chaque appel. Aucun jeton d'utilisateur de A n'est accepté."
+      }
+    },
+    "headers": {
+      "ETag": {
+        "description": "Empreinte SHA-256 de la page (éléments et curseur suivant). À renvoyer en `If-None-Match`.",
+        "schema": {
+          "type": "string",
+          "example": "\"5d41402abc4b2a76b9719d911017c592ae2b8f0e4d7c3b1a2f6e9d8c7b6a5f40\""
+        }
+      }
+    },
+    "parameters": {
+      "Limite": {
+        "name": "limite",
+        "in": "query",
+        "required": false,
+        "description": "Taille de page (1 à 500). Valeur absente ou invalide : 200. Valeur hors bornes : ramenée dans l'intervalle.",
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500,
+          "default": 200
+        }
+      },
+      "Curseur": {
+        "name": "curseur",
+        "in": "query",
+        "required": false,
+        "description": "Curseur opaque reçu dans `curseur_suivant` de la page précédente. Les autres paramètres doivent rester identiques.",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "ModifieDepuis": {
+        "name": "modifie_depuis",
+        "in": "query",
+        "required": false,
+        "description": "Date-heure ISO 8601 : seuls les objets modifiés à partir de cette date (incluse) sont renvoyés.",
+        "schema": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "example": "2026-10-27T08:00:00Z"
+      },
+      "IfNoneMatch": {
+        "name": "If-None-Match",
+        "in": "header",
+        "required": false,
+        "description": "`ETag` reçu lors de la lecture précédente de la même page : 304 si rien n'a changé.",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "FiltreAnneeId": {
+        "name": "annee_id",
+        "in": "query",
+        "required": false,
+        "description": "UUID public de l'année académique.",
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "FiltreCampusId": {
+        "name": "campus_id",
+        "in": "query",
+        "required": false,
+        "description": "UUID public du campus.",
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "FiltreFiliereId": {
+        "name": "filiere_id",
+        "in": "query",
+        "required": false,
+        "description": "UUID public de la filière.",
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "FiltreClasseId": {
+        "name": "classe_id",
+        "in": "query",
+        "required": false,
+        "description": "UUID public de la classe.",
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "FiltreGroupeId": {
+        "name": "groupe_id",
+        "in": "query",
+        "required": false,
+        "description": "UUID public du groupe.",
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "FiltreGroupeIdEtudiants": {
+        "name": "groupe_id",
+        "in": "query",
+        "required": false,
+        "description": "UUID public du groupe : étudiants qui appartiennent **aujourd'hui** au groupe (historique daté).",
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "FiltreEtudiantId": {
+        "name": "etudiant_id",
+        "in": "query",
+        "required": false,
+        "description": "UUID public de l'étudiant.",
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "FiltreMatriculeIipea": {
+        "name": "matricule_iipea",
+        "in": "query",
+        "required": false,
+        "description": "Matricule IIPEA exact.",
+        "schema": {
+          "type": "string"
+        },
+        "example": "DEMO-2026-0001"
+      },
+      "FiltreRessource": {
+        "name": "ressource",
+        "in": "query",
+        "required": false,
+        "description": "Ressource supprimée.",
+        "schema": {
+          "$ref": "#/components/schemas/NomRessource"
+        }
+      },
+      "IdempotencyKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "description": "Clé d'idempotence, 10 à 200 caractères. Recommandé : `type:reference:version`.",
+        "schema": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 200
+        },
+        "example": "affectation_publiee:9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c05:2"
+      }
+    },
+    "responses": {
+      "NonModifie": {
+        "description": "Page inchangée depuis l'`ETag` fourni (corps vide)."
+      },
+      "RequeteInvalide": {
+        "description": "Paramètre invalide : `PARAMETRE_INVALIDE` (date, période, filtre obligatoire), `CURSEUR_INVALIDE`.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Probleme"
+            },
+            "example": {
+              "title": "modifie_depuis doit être une date ISO 8601.",
+              "status": 400,
+              "code": "PARAMETRE_INVALIDE",
+              "reessayable": false
+            }
+          }
+        }
+      },
+      "NonAuthentifie": {
+        "description": "Jeton absent (`JETON_ABSENT`), invalide — signature, `kid`, émetteur, audience, expiration ou revendications — (`JETON_INVALIDE`) ou déjà utilisé (`JETON_REJOUE`).",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Probleme"
+            },
+            "example": {
+              "title": "Jeton absent",
+              "status": 401,
+              "code": "JETON_ABSENT",
+              "reessayable": false
+            }
+          }
+        }
+      },
+      "ScopeInsuffisant": {
+        "description": "Le jeton n'a pas le scope requis par la route (`SCOPE_INSUFFISANT`).",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Probleme"
+            },
+            "example": {
+              "title": "Scope insuffisant",
+              "status": 403,
+              "code": "SCOPE_INSUFFISANT",
+              "reessayable": false
+            }
+          }
+        }
+      },
+      "Introuvable": {
+        "description": "Objet inconnu (`INTROUVABLE`).",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Probleme"
+            },
+            "example": {
+              "title": "Inconnu",
+              "status": 404,
+              "code": "INTROUVABLE",
+              "reessayable": false
+            }
+          }
+        }
+      },
+      "Indisponible": {
+        "description": "Erreur technique (base indisponible…) : `INDISPONIBLE`, réessayable.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Probleme"
+            },
+            "example": {
+              "title": "Service momentanément indisponible",
+              "status": 503,
+              "code": "INDISPONIBLE",
+              "reessayable": true
+            }
+          }
+        }
+      },
+      "EvenementInvalide": {
+        "description": "Corps hors contrat, **rien n'est enregistré** : `CLE_IDEMPOTENCE_ABSENTE`, `CORPS_INVALIDE` (le titre nomme le champ fautif), `TYPE_INVALIDE` (type incohérent avec la route).",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Probleme"
+            },
+            "example": {
+              "title": "Champ « donnees.semestre » : « S1 » ou « S2 » attendu.",
+              "status": 400,
+              "code": "CORPS_INVALIDE",
+              "reessayable": false
+            }
+          }
+        }
+      },
+      "CleDejaUtilisee": {
+        "description": "La clé d'idempotence a déjà servi pour un contenu différent (`CLE_DEJA_UTILISEE`).",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Probleme"
+            },
+            "example": {
+              "title": "Clé d'idempotence déjà utilisée.",
+              "status": 409,
+              "code": "CLE_DEJA_UTILISEE",
+              "reessayable": false
+            }
+          }
+        }
+      },
+      "IntegrationIndisponible": {
+        "description": "L'événement est enregistré (`recu`) mais son intégration a échoué techniquement (`INDISPONIBLE`, réessayable) : renvoyer **la même requête avec la même clé** ; A peut aussi le reprendre seul.",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Probleme"
+            },
+            "example": {
+              "title": "Intégration momentanément impossible : renvoyer l'événement.",
+              "status": 503,
+              "code": "INDISPONIBLE",
+              "reessayable": true
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Probleme": {
+        "type": "object",
+        "description": "Erreur au format `application/problem+json` (RFC 9457).",
+        "required": [
+          "title",
+          "status",
+          "code",
+          "reessayable"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "Message lisible."
+          },
+          "status": {
+            "type": "integer",
+            "description": "Code HTTP."
+          },
+          "code": {
+            "type": "string",
+            "description": "Code stable, exploitable par programme.",
+            "enum": [
+              "JETON_ABSENT",
+              "JETON_INVALIDE",
+              "JETON_REJOUE",
+              "SCOPE_INSUFFISANT",
+              "INTROUVABLE",
+              "PARAMETRE_INVALIDE",
+              "CURSEUR_INVALIDE",
+              "CLE_IDEMPOTENCE_ABSENTE",
+              "CORPS_INVALIDE",
+              "TYPE_INVALIDE",
+              "CLE_DEJA_UTILISEE",
+              "INDISPONIBLE"
+            ]
+          },
+          "reessayable": {
+            "type": "boolean",
+            "description": "Vrai : B peut retenter plus tard la même requête."
+          }
+        }
+      },
+      "Sante": {
+        "type": "object",
+        "required": [
+          "statut",
+          "version_contrat",
+          "heure_serveur"
+        ],
+        "properties": {
+          "statut": {
+            "type": "string",
+            "description": "Toujours `disponible` quand l'API répond.",
+            "enum": [
+              "disponible"
+            ]
+          },
+          "version_contrat": {
+            "type": "string",
+            "description": "Version du contrat implémentée par A.",
+            "example": "0.2.0"
+          },
+          "heure_serveur": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Heure du serveur A (UTC), utile pour contrôler le décalage d'horloge des jetons."
+          }
+        }
+      },
+      "PageBase": {
+        "type": "object",
+        "required": [
+          "elements",
+          "curseur_suivant",
+          "genere_le"
+        ],
+        "properties": {
+          "elements": {
+            "type": "array",
+            "items": {}
+          },
+          "curseur_suivant": {
+            "type": "string",
+            "description": "Curseur de la page suivante ; `null` sur la dernière page.",
+            "nullable": true
+          },
+          "genere_le": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Heure de génération de la réponse."
+          }
+        }
+      },
+      "NomRessource": {
+        "type": "string",
+        "description": "Ressource du contrat.",
+        "enum": [
+          "campus",
+          "annee_academique",
+          "semestre",
+          "ecole",
+          "departement",
+          "filiere",
+          "niveau",
+          "classe",
+          "groupe",
+          "etudiant",
+          "maquette"
+        ]
+      },
+      "AnneeAcademique": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifiant public."
+          },
+          "code": {
+            "type": "string",
+            "description": "Libellé de l'année dans A, par exemple `2026-2027`."
+          },
+          "libelle": {
+            "type": "string",
+            "description": "Libellé affichable."
+          },
+          "actif": {
+            "type": "boolean",
+            "description": "Toujours `true` dans cette version : un objet retiré de A apparaît dans `/suppressions`."
+          },
+          "etats_par_campus": {
+            "type": "array",
+            "description": "État de l'année sur chaque campus.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "campus_id": {
+                  "type": "string",
+                  "format": "uuid",
+                  "description": "Campus."
+                },
+                "etat": {
+                  "type": "string",
+                  "description": "`en_cours` ou `terminee`.",
+                  "enum": [
+                    "en_cours",
+                    "terminee"
+                  ]
+                },
+                "ouverte_le": {
+                  "type": "string",
+                  "description": "Date d'ouverture sur ce campus (ISO 8601).",
+                  "format": "date-time",
+                  "nullable": true
+                },
+                "fermee_le": {
+                  "type": "string",
+                  "description": "Date de fermeture sur ce campus (ISO 8601).",
+                  "format": "date-time",
+                  "nullable": true
+                }
+              }
+            }
+          },
+          "modifie_le": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Dernière modification dans A (UTC). Sert à `modifie_depuis` et au tri des pages."
+          }
+        }
+      },
+      "Semestre": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifiant public."
+          },
+          "code": {
+            "type": "string",
+            "description": "Code `S1`, `S2`… déduit du libellé (libellé brut s'il ne contient aucun chiffre)."
+          },
+          "libelle": {
+            "type": "string",
+            "description": "Libellé dans A."
+          },
+          "code_semestre": {
+            "type": "string",
+            "description": "Identique à `code`."
+          },
+          "periodes": {
+            "type": "array",
+            "items": {},
+            "description": "Toujours vide : A ne connaît pas les dates des semestres."
+          },
+          "actif": {
+            "type": "boolean",
+            "description": "Toujours `true` dans cette version : un objet retiré de A apparaît dans `/suppressions`."
+          },
+          "modifie_le": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Dernière modification dans A (UTC). Sert à `modifie_depuis` et au tri des pages."
+          }
+        }
+      },
+      "Campus": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifiant public."
+          },
+          "code": {
+            "type": "string",
+            "description": "Toujours `null` : A n'a pas de code de campus.",
+            "nullable": true
+          },
+          "libelle": {
+            "type": "string",
+            "description": "Nom du site dans A."
+          },
+          "ville": {
+            "type": "string",
+            "description": "Adresse du site dans A.",
+            "nullable": true
+          },
+          "campus_parent_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Toujours `null`.",
+            "nullable": true
+          },
+          "actif": {
+            "type": "boolean",
+            "description": "Toujours `true` dans cette version : un objet retiré de A apparaît dans `/suppressions`."
+          },
+          "modifie_le": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Dernière modification dans A (UTC). Sert à `modifie_depuis` et au tri des pages."
+          }
+        }
+      },
+      "Ecole": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifiant public."
+          },
+          "code": {
+            "type": "string",
+            "description": "Code de l'école.",
+            "nullable": true
+          },
+          "libelle": {
+            "type": "string",
+            "description": "Nom."
+          },
+          "actif": {
+            "type": "boolean",
+            "description": "Vrai si le statut de l'école est `actif` dans A."
+          },
+          "modifie_le": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Dernière modification dans A (UTC). Sert à `modifie_depuis` et au tri des pages."
+          }
+        }
+      },
+      "Departement": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifiant public."
+          },
+          "code": {
+            "type": "string",
+            "description": "Sigle.",
+            "nullable": true
+          },
+          "libelle": {
+            "type": "string",
+            "description": "Nom."
+          },
+          "ecole_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "École de rattachement.",
+            "nullable": true
+          },
+          "actif": {
+            "type": "boolean",
+            "description": "Toujours `true` dans cette version : un objet retiré de A apparaît dans `/suppressions`."
+          },
+          "modifie_le": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Dernière modification dans A (UTC). Sert à `modifie_depuis` et au tri des pages."
+          }
+        }
+      },
+      "Filiere": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifiant public."
+          },
+          "code": {
+            "type": "string",
+            "description": "Sigle.",
+            "nullable": true
+          },
+          "libelle": {
+            "type": "string",
+            "description": "Nom."
+          },
+          "departement_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Département.",
+            "nullable": true
+          },
+          "filiere_mere_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Filière mère éventuelle.",
+            "nullable": true
+          },
+          "univers": {
+            "type": "string",
+            "description": "Déduit du type de filière de A ; `null` si inconnu.",
+            "enum": [
+              "universite",
+              "grande_ecole",
+              null
+            ],
+            "nullable": true
+          },
+          "type_formation": {
+            "type": "string",
+            "description": "Déduit du type de filière de A ; `null` si inconnu.",
+            "enum": [
+              "initiale",
+              "continue",
+              null
+            ],
+            "nullable": true
+          },
+          "actif": {
+            "type": "boolean",
+            "description": "Toujours `true` dans cette version : un objet retiré de A apparaît dans `/suppressions`."
+          },
+          "modifie_le": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Dernière modification dans A (UTC). Sert à `modifie_depuis` et au tri des pages."
+          }
+        }
+      },
+      "Niveau": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifiant public."
+          },
+          "code": {
+            "type": "string",
+            "description": "Toujours `null` : utiliser `code_niveau`.",
+            "nullable": true
+          },
+          "libelle": {
+            "type": "string",
+            "description": "Libellé libre dans A (« LICENCE 1 », « LICENCE 2 PRO »…)."
+          },
+          "filiere_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Filière.",
+            "nullable": true
+          },
+          "annee_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Année académique.",
+            "nullable": true
+          },
+          "campus_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Campus.",
+            "nullable": true
+          },
+          "ordre": {
+            "type": "integer",
+            "nullable": true,
+            "description": "Ordre du niveau dans la filière."
+          },
+          "niveau_suivant_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Niveau suivant.",
+            "nullable": true
+          },
+          "actif": {
+            "type": "boolean",
+            "description": "Toujours `true` dans cette version : un objet retiré de A apparaît dans `/suppressions`."
+          },
+          "modifie_le": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Dernière modification dans A (UTC). Sert à `modifie_depuis` et au tri des pages."
+          },
+          "code_niveau": {
+            "type": "string",
+            "description": "Code normalisé calculé à partir du libellé (`L1`…`L3`, `L1_PRO`…, `M1`, `M2`, `M1_PRO`…, `BTS1`, `BTS2`) ; `null` si le libellé n'est pas reconnu.",
+            "example": "L2_PRO",
+            "nullable": true
+          }
+        }
+      },
+      "Classe": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifiant public."
+          },
+          "code": {
+            "type": "string",
+            "description": "Toujours `null`.",
+            "nullable": true
+          },
+          "libelle": {
+            "type": "string",
+            "description": "Nom."
+          },
+          "niveau_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Niveau.",
+            "nullable": true
+          },
+          "filiere_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Filière.",
+            "nullable": true
+          },
+          "annee_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Année académique.",
+            "nullable": true
+          },
+          "actif": {
+            "type": "boolean",
+            "description": "Toujours `true` dans cette version : un objet retiré de A apparaît dans `/suppressions`."
+          },
+          "modifie_le": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Dernière modification dans A (UTC). Sert à `modifie_depuis` et au tri des pages."
+          }
+        }
+      },
+      "Groupe": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifiant public."
+          },
+          "code": {
+            "type": "string",
+            "description": "Toujours `null`.",
+            "nullable": true
+          },
+          "libelle": {
+            "type": "string",
+            "description": "Nom."
+          },
+          "classe_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Classe.",
+            "nullable": true
+          },
+          "niveau_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Niveau de la classe.",
+            "nullable": true
+          },
+          "capacite_max": {
+            "type": "integer",
+            "nullable": true,
+            "description": "Capacité maximale."
+          },
+          "principal": {
+            "type": "boolean",
+            "nullable": true,
+            "description": "Groupe principal de la classe."
+          },
+          "actif": {
+            "type": "boolean",
+            "description": "Toujours `true` dans cette version : un objet retiré de A apparaît dans `/suppressions`."
+          },
+          "modifie_le": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Dernière modification dans A (UTC). Sert à `modifie_depuis` et au tri des pages."
+          }
+        }
+      },
+      "Etudiant": {
+        "type": "object",
+        "description": "Données minimisées : ni contact, ni date de naissance, ni donnée financière.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifiant public."
+          },
+          "matricule_iipea": {
+            "type": "string",
+            "description": "Matricule IIPEA, clé de rapprochement."
+          },
+          "nom": {
+            "type": "string",
+            "description": "Nom."
+          },
+          "prenoms": {
+            "type": "string",
+            "description": "Prénoms.",
+            "nullable": true
+          },
+          "statut_inscription": {
+            "type": "string",
+            "description": "Statut d'inscription normalisé (`inscrit`, `en_attente`, ou statut de A en minuscules avec `_`)."
+          },
+          "actif": {
+            "type": "boolean",
+            "description": "Toujours `true` dans cette version : un objet retiré de A apparaît dans `/suppressions`."
+          },
+          "modifie_le": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Dernière modification dans A (UTC). Sert à `modifie_depuis` et au tri des pages."
+          }
+        }
+      },
+      "Appartenance": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifiant public."
+          },
+          "etudiant_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Étudiant."
+          },
+          "groupe_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Groupe."
+          },
+          "date_debut": {
+            "type": "string",
+            "description": "Début (`AAAA-MM-JJ`).",
+            "format": "date"
+          },
+          "date_fin": {
+            "type": "string",
+            "description": "Fin (`AAAA-MM-JJ`) ; `null` : en cours.",
+            "format": "date",
+            "nullable": true
+          },
+          "actif": {
+            "type": "boolean",
+            "description": "Toujours `true` dans cette version : un objet retiré de A apparaît dans `/suppressions`."
+          },
+          "modifie_le": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Dernière modification dans A (UTC). Sert à `modifie_depuis` et au tri des pages."
+          }
+        }
+      },
+      "Module": {
+        "type": "object",
+        "description": "Matière (ECUE) de A. Les taux horaires ne sont jamais transmis.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifiant public : `module_id` des événements."
+          },
+          "code": {
+            "type": "string",
+            "description": "Code ECUE.",
+            "nullable": true
+          },
+          "libelle": {
+            "type": "string",
+            "description": "Nom."
+          },
+          "coefficient": {
+            "type": "number",
+            "nullable": true
+          },
+          "credits": {
+            "type": "number",
+            "nullable": true
+          },
+          "volume_cm_heures": {
+            "type": "number",
+            "description": "Volume CM (0 si non renseigné)."
+          },
+          "volume_td_heures": {
+            "type": "number",
+            "description": "Volume TD (0 si non renseigné)."
+          },
+          "volume_tp_heures": {
+            "type": "number",
+            "description": "Toujours 0 : A ne gère pas les TP."
+          },
+          "mode_evaluation": {
+            "type": "string",
+            "description": "Mode d'évaluation de la matière dans A.",
+            "enum": [
+              "note_1_note_2_partiel",
+              "note_1_partiel",
+              "note_2_partiel",
+              "partiel_only",
+              "note_1_note_2",
+              "note_1_only",
+              "note_2_only",
+              null
+            ],
+            "nullable": true
+          }
+        }
+      },
+      "UE": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifiant public."
+          },
+          "code": {
+            "type": "string",
+            "description": "Code UE.",
+            "nullable": true
+          },
+          "libelle": {
+            "type": "string",
+            "description": "Libellé.",
+            "nullable": true
+          },
+          "semestre": {
+            "type": "string",
+            "description": "Semestre (`S1`, `S2`…).",
+            "nullable": true
+          },
+          "modules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Module"
+            }
+          }
+        }
+      },
+      "Maquette": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifiant public."
+          },
+          "code": {
+            "type": "string",
+            "description": "Toujours `null`.",
+            "nullable": true
+          },
+          "libelle": {
+            "type": "string",
+            "description": "Libellé construit : « Maquette <filière> <niveau> <année> »."
+          },
+          "version": {
+            "type": "integer",
+            "description": "Augmente à chaque modification de la maquette, de ses UE ou de ses matières."
+          },
+          "filiere_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Filière.",
+            "nullable": true
+          },
+          "niveau_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Niveau.",
+            "nullable": true
+          },
+          "annee_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Année académique.",
+            "nullable": true
+          },
+          "parcours": {
+            "type": "string",
+            "description": "Parcours éventuel.",
+            "nullable": true
+          },
+          "ues": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UE"
+            }
+          },
+          "actif": {
+            "type": "boolean",
+            "description": "Toujours `true` dans cette version : un objet retiré de A apparaît dans `/suppressions`."
+          },
+          "modifie_le": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Dernière modification dans A (UTC). Sert à `modifie_depuis` et au tri des pages."
+          }
+        }
+      },
+      "Suppression": {
+        "type": "object",
+        "properties": {
+          "ressource": {
+            "$ref": "#/components/schemas/NomRessource"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifiant public de l'objet supprimé."
+          },
+          "supprime_le": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Date de suppression dans A."
+          }
+        }
+      },
+      "Effectif": {
+        "type": "object",
+        "required": [
+          "groupe_id",
+          "effectif",
+          "calcule_le",
+          "regle"
+        ],
+        "properties": {
+          "groupe_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Groupe."
+          },
+          "effectif": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "calcule_le": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Instant du calcul."
+          },
+          "regle": {
+            "type": "string",
+            "description": "Règle de calcul appliquée."
+          }
+        }
+      },
+      "Presences": {
+        "type": "object",
+        "required": [
+          "source_disponible",
+          "elements",
+          "genere_le"
+        ],
+        "properties": {
+          "source_disponible": {
+            "type": "boolean",
+            "description": "Faux tant que l'application d'assiduité n'est pas déployée."
+          },
+          "elements": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "etudiant_id": {
+                  "type": "string",
+                  "format": "uuid",
+                  "description": "Étudiant."
+                },
+                "matricule_iipea": {
+                  "type": "string",
+                  "description": "Matricule IIPEA."
+                },
+                "groupe_id": {
+                  "type": "string",
+                  "format": "uuid",
+                  "description": "Groupe des appels."
+                },
+                "du": {
+                  "type": "string",
+                  "description": "Début de période.",
+                  "format": "date"
+                },
+                "au": {
+                  "type": "string",
+                  "description": "Fin de période.",
+                  "format": "date"
+                },
+                "cours_appeles": {
+                  "type": "integer"
+                },
+                "presences": {
+                  "type": "integer"
+                },
+                "absences_justifiees": {
+                  "type": "integer"
+                },
+                "absences_injustifiees": {
+                  "type": "integer"
+                },
+                "retards": {
+                  "type": "integer",
+                  "nullable": true,
+                  "description": "Toujours `null` : non suivis par la source."
+                },
+                "taux_presence": {
+                  "type": "number",
+                  "nullable": true,
+                  "description": "Pourcentage à une décimale ; `null` si aucun cours appelé."
+                },
+                "calcule_le": {
+                  "type": "string",
+                  "format": "date-time",
+                  "description": "Instant du calcul."
+                }
+              }
+            }
+          },
+          "regle": {
+            "type": "string",
+            "description": "Règle de calcul (absente si la source est indisponible)."
+          },
+          "genere_le": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Heure de génération."
+          }
+        }
+      },
+      "Acteur": {
+        "type": "object",
+        "required": [
+          "reference",
+          "nom_affiche"
+        ],
+        "properties": {
+          "reference": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Référence publique de la personne dans B."
+          },
+          "nom_affiche": {
+            "type": "string",
+            "description": "Nom affiché (255 caractères au plus).",
+            "maxLength": 255
+          }
+        }
+      },
+      "EnveloppeEvenement": {
+        "type": "object",
+        "description": "Enveloppe commune des événements intégrés par A (contrôlée avant tout enregistrement).",
+        "required": [
+          "identifiant",
+          "type",
+          "version",
+          "horodatage",
+          "auteur",
+          "donnees"
+        ],
+        "properties": {
+          "identifiant": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifiant de l'événement dans B."
+          },
+          "type": {
+            "type": "string",
+            "description": "Type d'événement, cohérent avec la route."
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Version de l'objet publié."
+          },
+          "horodatage": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Date-heure de publication dans B."
+          },
+          "auteur": {
+            "$ref": "#/components/schemas/Acteur"
+          },
+          "validateur": {
+            "$ref": "#/components/schemas/Acteur"
+          },
+          "donnees": {
+            "type": "object"
+          }
+        }
+      },
+      "EvenementAffectationPubliee": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/EnveloppeEvenement"
+          },
+          {
+            "type": "object",
+            "required": [
+              "validateur",
+              "donnees"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "description": "Type.",
+                "enum": [
+                  "affectation_publiee"
+                ]
+              },
+              "donnees": {
+                "type": "object",
+                "required": [
+                  "affectation_reference",
+                  "enseignant",
+                  "module_id",
+                  "groupe_id",
+                  "annee_id",
+                  "semestre",
+                  "active"
+                ],
+                "properties": {
+                  "affectation_reference": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Référence stable de l'affectation dans B."
+                  },
+                  "enseignant": {
+                    "$ref": "#/components/schemas/Acteur"
+                  },
+                  "module_id": {
+                    "type": "string",
+                    "description": "UUID public du module (matière) de A, lu dans `/maquettes`.",
+                    "maxLength": 64
+                  },
+                  "groupe_id": {
+                    "type": "string",
+                    "description": "UUID public du groupe de A.",
+                    "maxLength": 64
+                  },
+                  "annee_id": {
+                    "type": "string",
+                    "description": "UUID public de l'année académique de A.",
+                    "maxLength": 64
+                  },
+                  "semestre": {
+                    "type": "string",
+                    "description": "Semestre.",
+                    "enum": [
+                      "S1",
+                      "S2"
+                    ]
+                  },
+                  "active": {
+                    "type": "boolean",
+                    "description": "`false` : retrait de l'affectation."
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "LigneNote": {
+        "type": "object",
+        "description": "Une note chiffrée (`valeur`, `motif_absence: null`) **ou** un motif d'absence (`valeur: null`).",
+        "required": [
+          "matricule_iipea",
+          "etudiant_id",
+          "valeur",
+          "motif_absence"
+        ],
+        "properties": {
+          "matricule_iipea": {
+            "type": "string",
+            "description": "Matricule IIPEA (doit correspondre à `etudiant_id`).",
+            "maxLength": 64
+          },
+          "etudiant_id": {
+            "type": "string",
+            "description": "UUID public de l'étudiant de A.",
+            "maxLength": 64
+          },
+          "valeur": {
+            "type": "number",
+            "minimum": 0,
+            "nullable": true,
+            "description": "Note sur `bareme`."
+          },
+          "motif_absence": {
+            "type": "string",
+            "description": "Motif quand il n'y a pas de note : jamais converti en 0.",
+            "enum": [
+              "ABS",
+              "ABJ",
+              "DISP",
+              "NR",
+              null
+            ],
+            "nullable": true
+          }
+        }
+      },
+      "EvenementNotesValidees": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/EnveloppeEvenement"
+          },
+          {
+            "type": "object",
+            "required": [
+              "validateur",
+              "donnees"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "description": "Type.",
+                "enum": [
+                  "notes_validees"
+                ]
+              },
+              "donnees": {
+                "type": "object",
+                "required": [
+                  "lot",
+                  "evaluation",
+                  "enseignant_reference",
+                  "valide_le",
+                  "lignes"
+                ],
+                "properties": {
+                  "lot": {
+                    "type": "object",
+                    "required": [
+                      "reference",
+                      "version",
+                      "version_remplacee"
+                    ],
+                    "properties": {
+                      "reference": {
+                        "type": "string",
+                        "format": "uuid",
+                        "description": "Référence stable du lot dans B."
+                      },
+                      "version": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Égale à la `version` de l'enveloppe."
+                      },
+                      "version_remplacee": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "nullable": true
+                      }
+                    }
+                  },
+                  "evaluation": {
+                    "type": "object",
+                    "required": [
+                      "module_id",
+                      "groupe_id",
+                      "annee_id",
+                      "semestre",
+                      "composante",
+                      "bareme"
+                    ],
+                    "properties": {
+                      "module_id": {
+                        "type": "string",
+                        "description": "UUID public du module de A.",
+                        "maxLength": 64
+                      },
+                      "groupe_id": {
+                        "type": "string",
+                        "description": "UUID public du groupe de A.",
+                        "maxLength": 64
+                      },
+                      "annee_id": {
+                        "type": "string",
+                        "description": "UUID public de l'année de A.",
+                        "maxLength": 64
+                      },
+                      "semestre": {
+                        "type": "string",
+                        "description": "Semestre de l'affectation.",
+                        "enum": [
+                          "S1",
+                          "S2"
+                        ]
+                      },
+                      "session_id": {
+                        "type": "string",
+                        "description": "Session éventuelle.",
+                        "maxLength": 64,
+                        "nullable": true
+                      },
+                      "composante": {
+                        "type": "string",
+                        "description": "Composante de la matière concernée par le lot.",
+                        "enum": [
+                          "note1",
+                          "note2",
+                          "partiel"
+                        ]
+                      },
+                      "bareme": {
+                        "type": "number",
+                        "exclusiveMinimum": true,
+                        "minimum": 0,
+                        "description": "Barème (> 0) ; A ramène les notes sur 20."
+                      }
+                    }
+                  },
+                  "enseignant_reference": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Référence de l'enseignant dans B (celui de l'affectation)."
+                  },
+                  "valide_le": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "Date-heure du visa."
+                  },
+                  "lignes": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "Un étudiant au plus une fois.",
+                    "items": {
+                      "$ref": "#/components/schemas/LigneNote"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      },
+      "EvenementNonIntegre": {
+        "type": "object",
+        "description": "Événement enregistré tel quel. A contrôle seulement `type` ; le reste suit le contrat de B.",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "description": "Type attendu par la route."
+          }
+        },
+        "additionalProperties": true
+      },
+      "Rejet": {
+        "type": "object",
+        "properties": {
+          "ligne": {
+            "type": "string",
+            "description": "Matricule IIPEA (refus d'une ligne) ou référence du lot / de l'affectation (refus global)."
+          },
+          "code": {
+            "type": "string",
+            "description": "Code de refus.",
+            "enum": [
+              "VERSION_OBSOLETE",
+              "MODULE_INCONNU",
+              "GROUPE_INCONNU",
+              "AFFECTATION_INCONNUE",
+              "MATRICULE_INCONNU",
+              "ETUDIANT_HORS_GROUPE",
+              "VALEUR_HORS_BAREME",
+              "NOTE_VERROUILLEE",
+              "AUTRE"
+            ]
+          },
+          "message": {
+            "type": "string",
+            "description": "Explication lisible."
+          }
+        }
+      },
+      "Accuse": {
+        "type": "object",
+        "required": [
+          "id_reception",
+          "cle_idempotence",
+          "statut",
+          "recu_le",
+          "traite_le",
+          "rejets"
+        ],
+        "properties": {
+          "id_reception": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifiant de réception attribué par A."
+          },
+          "cle_idempotence": {
+            "type": "string",
+            "description": "Clé `Idempotency-Key` reçue."
+          },
+          "statut": {
+            "type": "string",
+            "description": "`recu` : enregistré, pas encore intégré ; `integre` ; `rejete` ; `rejete_partiellement`.",
+            "enum": [
+              "recu",
+              "integre",
+              "rejete",
+              "rejete_partiellement"
+            ]
+          },
+          "recu_le": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Réception."
+          },
+          "traite_le": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Traitement ; `null` tant que le statut est `recu`.",
+            "nullable": true
+          },
+          "rejets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Rejet"
+            }
+          }
+        }
+      }
+    }
+  }
+}

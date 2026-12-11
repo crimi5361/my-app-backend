@@ -185,6 +185,8 @@ const apiRoutes = [
   { path: '/api/public',          route: require('./routes/public.routes') },
   // Intégration machine avec l'Application B (jeton RS256 de B, jamais de jeton d'utilisateur)
   { path: '/api/integration/v1',  route: require('./routes/integrationB.routes') },
+  // Documentation Swagger de ces routes d'intégration (accès contrôlé : voir le fichier de route)
+  { path: '/api/docs',            route: require('./routes/docsIntegrationB.routes') },
   { path: '/api/change_Password', route: require('./routes/changePassWord.routes') },
 ];
 

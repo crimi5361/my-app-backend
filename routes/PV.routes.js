@@ -2,6 +2,8 @@ const express = require('express');
 const router = express.Router();
 const authenticateToken = require('../middleware/auth.middleware');
 const pvController = require('../controllers/PV.controller');
+const authorizeRoles = require('../middleware/authorize.middleware');
+const { ROLES_AUTORISES: ROLES_CLOTURE_PV } = require('../services/pvCloture.service');
 
 /**
  * @swagger
@@ -220,6 +222,66 @@ router.get('/api/groupe/:groupeId', authenticateToken, pvController.genererPVByG
  *         description: Erreur serveur
  */
 router.get('/api/groupe/:groupeId/semestre/:semestreId', pvController.genererPVBySemestre);
+
+/**
+ * @swagger
+ * /api/PV/api/groupe/{groupeId}/cloturer:
+ *   post:
+ *     summary: Clôturer le PV annuel d'un groupe et verrouiller les notes utilisées (A et B)
+ *     description: |
+ *       Calcule le PV (même calcul que la consultation), enregistre son instantané et son
+ *       empreinte SHA-256, puis verrouille en base chaque note utilisée — notes historiques de
+ *       MyIIPEA et notes officielles de l'ERP IIPEA (B). Ensuite, toute modification, suppression
+ *       ou nouvelle note sur le même étudiant, la même matière et la même année est refusée,
+ *       même en SQL direct. Rôles admin et scolarite. Un PV ne se clôture qu'une fois.
+ *     tags: [PV]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: groupeId
+ *         required: true
+ *         schema: { type: integer }
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [motif]
+ *             properties:
+ *               motif: { type: string, description: "Référence de la délibération du jury" }
+ *     responses:
+ *       201: { description: PV clôturé, notes verrouillées }
+ *       400: { description: Motif absent ou paramètres invalides }
+ *       403: { description: Rôle insuffisant }
+ *       409: { description: PV déjà clôturé, vide, ou étudiant sans année académique }
+ *       503: { description: Migration 003 absente }
+ */
+router.post('/api/groupe/:groupeId/cloturer', authenticateToken, authorizeRoles(...ROLES_CLOTURE_PV), pvController.cloturerPV);
+
+/**
+ * @swagger
+ * /api/PV/api/groupe/{groupeId}/semestre/{semestreId}/cloturer:
+ *   post:
+ *     summary: Clôturer le PV semestriel d'un groupe et verrouiller les notes utilisées (A et B)
+ *     description: Comme la clôture annuelle, limitée aux matières du semestre (1 ou 2).
+ *     tags: [PV]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: groupeId
+ *         required: true
+ *         schema: { type: integer }
+ *       - in: path
+ *         name: semestreId
+ *         required: true
+ *         schema: { type: integer, enum: [1, 2] }
+ *     responses:
+ *       201: { description: PV clôturé, notes verrouillées }
+ */
+router.post('/api/groupe/:groupeId/semestre/:semestreId/cloturer', authenticateToken, authorizeRoles(...ROLES_CLOTURE_PV), pvController.cloturerPV);
 
 /**
  * @swagger

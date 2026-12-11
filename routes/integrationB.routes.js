@@ -40,7 +40,7 @@ function erreurs(res, erreur, next) {
     return probleme(res, 400, erreur.code, erreur.message);
   }
   if (erreur instanceof evenements.ErreurEvenement) {
-    return probleme(res, erreur.statut, erreur.code, erreur.message);
+    return probleme(res, erreur.statut, erreur.code, erreur.message, Boolean(erreur.reessayable));
   }
   console.error('[integration-b]', erreur);
   return probleme(res, 503, 'INDISPONIBLE', 'Service momentanément indisponible', true);

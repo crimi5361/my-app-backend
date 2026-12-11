@@ -23,3 +23,14 @@ migrations/*
 !migrations/sql_2/
 migrations/sql_2/*
 !migrations/sql_2/046_caisse_par_site.sql
+# Intégration avec l'Application B : migrations requises par services/integrationB/* et
+# services/pvCloture.service.js (ordre : 001, 002, 003, 004 ; voir INTEGRATION_APPLICATION_B.md).
+!migrations/integration_b/
+migrations/integration_b/*
+!migrations/integration_b/001_integration_application_b.sql
+!migrations/integration_b/001_integration_application_b_annulation.sql
+!migrations/integration_b/002_integration_b_affectations_notes.sql
+!migrations/integration_b/002_integration_b_affectations_notes_annulation.sql
+!migrations/integration_b/003_cloture_pv_verrou_notes.sql
+!migrations/integration_b/003_cloture_pv_verrou_notes_annulation.sql
+!migrations/integration_b/004_correctif_historique_groupe_dates_futures.sql
