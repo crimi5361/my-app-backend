@@ -85,7 +85,7 @@ async function page(nomRessource, parametres) {
     if (parametres[nom]) conditions.push(`r.element->>'${nom}' = ${ajouter(String(parametres[nom]))}`);
   }
   if (parametres.groupe_id) {
-    if (nomRessource === 'etudiant') {
+    if (nomRessource === 'etudiant' || nomRessource === 'etudiant_contact') {
       // Étudiants appartenant aujourd'hui au groupe (historique daté).
       conditions.push(`EXISTS (
         SELECT 1 FROM appartenance_groupe ag

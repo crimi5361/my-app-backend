@@ -1,13 +1,15 @@
 // ============================================================================
-//  Routes d'intégration pour l'Application B — préfixe /api/integration/v1
+//  Routes d'intégration — préfixe /api/integration/v1
 //
-//  Séparées des routes des écrans : refus par défaut, authentification machine de B
-//  uniquement (middleware/integrationB.middleware.js), jamais de jeton d'utilisateur.
-//  Contrat : docs/architecture/contrat-api-a-b.yaml (dépôt de l'Application B), v0.2.
+//  Séparées des routes des écrans : refus par défaut, authentification machine des clients
+//  déclarés (Application B, e-learning : middleware/integrationB.middleware.js), jamais de jeton
+//  d'utilisateur. Chaque client n'a que les scopes qui lui sont accordés.
+//  Contrat A ↔ B : docs/architecture/contrat-api-a-b.yaml (dépôt de l'Application B), v0.2.
+//  Les événements B → A et leurs accusés sont réservés à l'Application B.
 // ============================================================================
 
 const express = require('express');
-const { authentifierApplicationB, probleme } = require('../middleware/integrationB.middleware');
+const { authentifierClient, probleme, EMETTEUR } = require('../middleware/integrationB.middleware');
 const lecture = require('../services/integrationB/lecture');
 const evenements = require('../services/integrationB/evenements');
 const assiduite = require('../services/integrationB/assiduite');
@@ -29,6 +31,8 @@ const LECTURES = {
   '/maquettes': ['maquette', 'referentiel:read'],
   '/suppressions': ['suppression', 'referentiel:read'],
   '/etudiants': ['etudiant', 'etudiants:read'],
+  // Contacts (e-mail, téléphone) : route à part, scope jamais accordé à B (minimisation A ↔ B).
+  '/etudiants/contacts': ['etudiant_contact', 'etudiants:contact'],
   '/appartenances': ['appartenance', 'etudiants:read'],
 };
 
@@ -46,14 +50,19 @@ function erreurs(res, erreur, next) {
   return probleme(res, 503, 'INDISPONIBLE', 'Service momentanément indisponible', true);
 }
 
-router.get('/sante', authentifierApplicationB(), (req, res) => {
+router.get('/sante', authentifierClient(), (req, res) => {
   res.json({ statut: 'disponible', version_contrat: VERSION_CONTRAT, heure_serveur: new Date().toISOString() });
 });
 
 for (const [chemin, [ressource, scope]] of Object.entries(LECTURES)) {
-  router.get(chemin, authentifierApplicationB(scope), async (req, res, next) => {
+  router.get(chemin, authentifierClient(scope), async (req, res, next) => {
     try {
       const contenu = await lecture.page(ressource, req.query);
+      if (ressource === 'etudiant_contact') {
+        // Données personnelles : trace de qui lit quoi (jamais les valeurs elles-mêmes).
+        console.info(`[integration] contacts lus par ${req.client.emetteur} (${req.client.kid}) : `
+          + `${contenu.elements.length} étudiant(s)`);
+      }
       const etag = `"${lecture.empreinte(contenu)}"`;
       res.set('ETag', etag);
       if (req.headers['if-none-match'] === etag) return res.status(304).end();
@@ -64,7 +73,7 @@ for (const [chemin, [ressource, scope]] of Object.entries(LECTURES)) {
   });
 }
 
-router.get('/groupes/:id/effectif', authentifierApplicationB('referentiel:read'), async (req, res, next) => {
+router.get('/groupes/:id/effectif', authentifierClient('referentiel:read'), async (req, res, next) => {
   try {
     const resultat = await lecture.effectif(req.params.id);
     return resultat ? res.json(resultat) : probleme(res, 404, 'INTROUVABLE', 'Groupe inconnu');
@@ -74,7 +83,7 @@ router.get('/groupes/:id/effectif', authentifierApplicationB('referentiel:read')
 });
 
 // Assiduité (application de Clovis, même base) : résumé par étudiant sur une période (B15).
-router.get('/presences', authentifierApplicationB('assiduite:read'), async (req, res, next) => {
+router.get('/presences', authentifierClient('assiduite:read'), async (req, res, next) => {
   try {
     return res.json(await assiduite.presences(req.query));
   } catch (erreur) {
@@ -82,8 +91,11 @@ router.get('/presences', authentifierApplicationB('assiduite:read'), async (req,
   }
 });
 
+// Événements B → A et accusés : contrat A ↔ B, Application B seulement.
+const RESERVE_B = { emetteurs: [EMETTEUR] };
+
 for (const [cleRoute, { scope }] of Object.entries(evenements.RECEPTIONS)) {
-  router.post(`/evenements/${cleRoute}`, authentifierApplicationB(scope), async (req, res, next) => {
+  router.post(`/evenements/${cleRoute}`, authentifierClient(scope, RESERVE_B), async (req, res, next) => {
     try {
       const { statutHttp, accuse } = await evenements.recevoir(cleRoute, req.get('Idempotency-Key'), req.body);
       return res.status(statutHttp).json(accuse);
@@ -93,7 +105,7 @@ for (const [cleRoute, { scope }] of Object.entries(evenements.RECEPTIONS)) {
   });
 }
 
-router.get('/evenements/:id', authentifierApplicationB(), async (req, res, next) => {
+router.get('/evenements/:id', authentifierClient('', RESERVE_B), async (req, res, next) => {
   try {
     const accuse = await evenements.lireAccuse(req.params.id);
     return accuse ? res.json(accuse) : probleme(res, 404, 'INTROUVABLE', 'Inconnu');

@@ -19,8 +19,26 @@ const fs = require('node:fs');
 process.env.DB_DATABASE = process.env.DB_DATABASE || 'myiipea_local';
 process.env.DB_HOST = process.env.DB_HOST || 'localhost';
 
+const os = require('node:os');
+const path = require('node:path');
+
+// Deux clients déclarés (CLIENTS_INTEGRATION) : B et l'e-learning, avec les scopes prévus.
 const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
-process.env.CLE_PUBLIQUE_APPLICATION_B = publicKey.export({ type: 'spki', format: 'pem' });
+const { privateKey: clePriveeElearning, publicKey: clePubliqueElearning } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+const pem = (cle) => cle.export({ type: 'spki', format: 'pem' });
+const DOSSIER_CLIENTS = fs.mkdtempSync(path.join(os.tmpdir(), 'openapi-clients-'));
+const FICHIER_CLIENTS = path.join(DOSSIER_CLIENTS, 'clients.json');
+fs.writeFileSync(FICHIER_CLIENTS, JSON.stringify({
+  'iipea-application-b': {
+    scopes: ['referentiel:read', 'etudiants:read', 'assiduite:read', 'affectations:write', 'edt:write', 'notes:write',
+      'supports:write', 'enseignants:write', 'evaluations:write', 'servicefait:write'],
+    cles: { 'b-test': pem(publicKey) },
+  },
+  'iipea-elearning': { scopes: ['referentiel:read', 'etudiants:read', 'etudiants:contact'], cles: { 'elearning-test': pem(clePubliqueElearning) } },
+}));
+process.env.CLIENTS_INTEGRATION = FICHIER_CLIENTS;
+delete process.env.CLE_PUBLIQUE_APPLICATION_B;
+delete process.env.CLES_PUBLIQUES_APPLICATION_B;
 
 const express = require('express');
 const jwt = require('jsonwebtoken');
@@ -36,10 +54,12 @@ const PREFIXE = '/api/integration/v1';
 let serveur;
 let base;
 
+/** Jeton de B ; pour le scope des contacts (jamais accordé à B), jeton de l'e-learning. */
 function jeton(scope) {
-  return jwt.sign({ scope, jti: crypto.randomUUID() }, privateKey, {
-    algorithm: 'RS256', expiresIn: '5m', issuer: 'iipea-application-b',
-    audience: 'iipea-application-a-integration', keyid: 'b-test',
+  const elearning = scope === 'etudiants:contact';
+  return jwt.sign({ scope, jti: crypto.randomUUID() }, elearning ? clePriveeElearning : privateKey, {
+    algorithm: 'RS256', expiresIn: '5m', issuer: elearning ? 'iipea-elearning' : 'iipea-application-b',
+    audience: 'iipea-application-a-integration', keyid: elearning ? 'elearning-test' : 'b-test',
   });
 }
 
@@ -56,6 +76,7 @@ before(async () => {
 after(async () => {
   await new Promise((resoudre) => serveur.close(resoudre));
   await pool.end();
+  fs.rmSync(DOSSIER_CLIENTS, { recursive: true, force: true });
 });
 
 /** Opérations documentées : [{ methode, chemin, operation }]. */
@@ -119,7 +140,7 @@ test('chaque opération a des réponses, une sécurité et un identifiant unique
   assert.equal(new Set(ids).size, ids.length);
   for (const { operation } of operations) {
     assert.ok(operation.responses && Object.keys(operation.responses).length, operation.operationId);
-    assert.deepEqual(operation.security, [{ jetonApplicationB: [] }], operation.operationId);
+    assert.deepEqual(operation.security, [{ jetonMachine: [] }], operation.operationId);
   }
 });
 

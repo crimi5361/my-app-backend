@@ -170,6 +170,23 @@ const RESSOURCES = {
       WHERE COALESCE(e.matricule_iipea, '') <> ''`,
   },
 
+  etudiant_contact: {
+    // Route /etudiants/contacts, scope `etudiants:contact` (e-learning ; jamais accordé à B).
+    // Seuls champs exposés : identifiant, matricule IIPEA, e-mail (institutionnel, sinon
+    // personnel), téléphone (telephone, sinon contact_etudiant). Jamais : mot de passe, contacts
+    // ou adresses des parents, pièces d'identité, paiements. Même population que /etudiants.
+    sql: `
+      SELECT e.modifie_le AS tri_date, e.uuid_public::text AS tri_id,
+        jsonb_build_object(
+          'id', e.uuid_public, 'matricule_iipea', e.matricule_iipea,
+          'email', COALESCE(NULLIF(btrim(e.email), ''), NULLIF(btrim(e.email_personnel), '')),
+          'telephone', COALESCE(NULLIF(btrim(e.telephone), ''), NULLIF(btrim(e.contact_etudiant), '')),
+          'modifie_le', ${iso('e.modifie_le')}
+        ) AS element
+      FROM etudiant e
+      WHERE COALESCE(e.matricule_iipea, '') <> ''`,
+  },
+
   appartenance: {
     sql: `
       SELECT ag.modifie_le AS tri_date, ag.uuid_public::text AS tri_id,

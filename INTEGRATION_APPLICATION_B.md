@@ -1,12 +1,12 @@
 # Intégration avec l'Application B (module pédagogique de l'ERP IIPEA)
 
-Routes machine sous **`/api/integration/v1`**, réservées à l'Application B. Elles sont séparées des routes des écrans : refus par défaut, aucun jeton d'utilisateur accepté. Le contrat de référence est `docs/architecture/contrat-api-a-b.yaml` du dépôt de B (version 0.2) et son guide `CONTRAT_A_B_GUIDE.md`.
+Routes machine sous **`/api/integration/v1`**, réservées aux clients déclarés : l'Application B et l'e-learning. Elles sont séparées des routes des écrans : refus par défaut, aucun jeton d'utilisateur accepté, et chaque client n'a que les scopes qui lui sont accordés. Le contrat de référence avec B est `docs/architecture/contrat-api-a-b.yaml` du dépôt de B (version 0.2) et son guide `CONTRAT_A_B_GUIDE.md`. Pour l'e-learning, la référence est le document de Christopher « API que Boga doit intégrer » (étapes 2 à 4). Son contrat `contrat-api-elearning.yaml` (dépôt IIPEA-ELearning) n'a pas encore été transmis à A.
 
 ## Fichiers
 
 | Fichier | Rôle |
 | --- | --- |
-| `middleware/integrationB.middleware.js` | Vérifie le jeton machine de B : JWT RS256, `kid`, émetteur, audience, `jti` jamais rejoué, scopes |
+| `middleware/integrationB.middleware.js` | Vérifie le jeton machine de chaque client déclaré (`CLIENTS_INTEGRATION`) : JWT RS256, `kid`, émetteur, audience, `jti` jamais rejoué (par émetteur), scopes demandés ∩ accordés ; renseigne `req.client` (et `req.applicationB` pour B) |
 | `routes/integrationB.routes.js` | Les routes du contrat |
 | `services/integrationB/ressources.js` | Correspondance tables de A → ressources du contrat (identifiants publics, minimisation, jamais de taux horaire) |
 | `services/integrationB/lecture.js` | Pagination par curseur, `modifie_depuis`, filtres, ETag, effectif d'un groupe |
@@ -15,13 +15,13 @@ Routes machine sous **`/api/integration/v1`**, réservées à l'Application B. E
 | `services/integrationB/notes.js` | `notes_validees` → `integration_b_lot_notes` / `integration_b_note` (versions, rejets ligne par ligne, verrou de A) |
 | `services/integrationB/referentielA.js` | Résolution des identifiants publics reçus (matière, groupe, année, étudiant) |
 | `services/integrationB/controle.js` | Contrôles de forme du contrat (400 avant tout enregistrement) |
-| `services/integrationB/notifications.js` | Notifications signées HMAC A → B : file, détecteur de modifications, envoi avec reprise |
-| `scripts/integrationB.js` | Exploitation : `detecter`, `envoyer`, `reprendre`, `tout [--boucle 60]`, `etat` |
+| `services/integrationB/notifications.js` | Notifications signées HMAC A → B et A → e-learning : file par destinataire, détecteur de modifications, envoi avec reprise, accusés de réception, relance manuelle |
+| `scripts/integrationB.js` | Exploitation : `detecter`, `envoyer`, `reprendre`, `tout [--boucle 60]`, `etat`, `relancer` |
 | `openapi/integrationB.openapi.js` | Documentation OpenAPI 3.0.3 de ces routes (source) ; fichier généré `openapi/integration-b.openapi.json` (`npm run docs:integration-b`) |
 | `routes/docsIntegrationB.routes.js` | Swagger UI sous `/api/docs/` et `/api/docs/openapi.json`, accès contrôlé |
-| `scripts/jetonLocalIntegrationB.js` | Poste local seulement : paire de clés de test et jetons machine (kid `b-local`) pour Swagger et les essais manuels |
+| `scripts/jetonLocalIntegrationB.js` | Poste local seulement : paires de clés de test, fichier `CLIENTS_INTEGRATION` local et jetons machine de B (kid `b-local`) ou de l'e-learning (`--emetteur elearning`, kid `elearning-local`) pour Swagger et les essais manuels |
 | `services/pvCloture.service.js` | Clôture des PV : instantané, empreinte, verrouillage des notes utilisées (A et B) |
-| `migrations/integration_b/` | Migrations 001 → 004 et annulations (versionnées) |
+| `migrations/integration_b/` | Migrations 001 → 005 et annulations (versionnées) |
 | `tests/integration_b/` | Tests (`npm run test:integration-b`), préparation de la base locale (`preparer_base.ps1`), données fictives, remise en état des données DEMO (`outils.js`) |
 
 ## Routes
@@ -29,8 +29,16 @@ Routes machine sous **`/api/integration/v1`**, réservées à l'Application B. E
 - `GET /sante`
 - Lecture (`referentiel:read`) : `/annees-academiques`, `/semestres`, `/campus`, `/ecoles`, `/departements`, `/filieres`, `/niveaux`, `/classes`, `/groupes`, `/groupes/{id}/effectif`, `/maquettes`, `/suppressions`
 - Lecture (`etudiants:read`) : `/etudiants`, `/appartenances`
+- Contacts (`etudiants:contact`, e-learning seulement) : `/etudiants/contacts`. Champs : `id`, `matricule_iipea`, `email` (colonne `email`, l'adresse institutionnelle, sinon `email_personnel`), `telephone` (`telephone`, sinon `contact_etudiant`), `modifie_le`. Jamais : mot de passe, contacts ou adresses des parents, pièces d'identité, paiements. Même population, pagination, `modifie_depuis`, ETag et filtres (`matricule_iipea`, `groupe_id`) que `/etudiants`. Chaque lecture est journalisée (client, nombre d'étudiants, jamais les valeurs). `/etudiants` reste minimisé (aucun contact) : pas de doublon entre les deux routes.
 - Assiduité (`assiduite:read`) : `/presences?du=&au=&groupe_id=|etudiant_id=` — lit en lecture seule les tables de l'application d'assiduité de Clovis (EduCheck) dans la même base (`services/integrationB/assiduite.js`) ; `source_disponible: false` tant qu'elles n'existent pas
-- Réception (scope `…:write` par type) : `POST /evenements/affectations-publiees`, `edt-publie`, `notes-validees`, `supports-publies`, `fiches-enseignants`, `campagnes-evaluation`, `service-fait-valide` ; accusé : `GET /evenements/{id_reception}`
+- Réception (scope `…:write` par type) : `POST /evenements/affectations-publiees`, `edt-publie`, `notes-validees`, `supports-publies`, `fiches-enseignants`, `campagnes-evaluation`, `service-fait-valide` ; accusé : `GET /evenements/{id_reception}`. Ces routes sont **réservées à l'Application B** : tout autre client reçoit 403 `CLIENT_NON_AUTORISE`.
+
+Clients et scopes prévus :
+
+| Client | Émetteur (`iss`) | Scopes accordés |
+| --- | --- | --- |
+| ERP pédagogique (B) | `iipea-application-b` | `referentiel:read`, `etudiants:read`, `assiduite:read`, les 7 scopes `…:write`. **Jamais** `etudiants:contact` : la configuration est refusée (contrat A ↔ B, minimisation) |
+| E-learning | `iipea-elearning` | `referentiel:read`, `etudiants:read`, `etudiants:contact` |
 
 **B est l'unique source des professeurs, des affectations et des notes** (décision du 10/12/2026). La table `professeur` et l'ancienne table `enseignement` de A ne sont ni lues ni écrites par l'intégration : l'enseignant n'est connu de A que par sa référence publique de B (`enseignant_reference`).
 
@@ -44,7 +52,7 @@ Déroulé d'une réception : contrôle de forme (400 : rien n'est enregistré) �
 
 ## Migration SQL à appliquer avant de déployer ce code
 
-Les scripts sont versionnés dans `migrations/integration_b/` : le code en dépend, donc ils sont listés nominativement dans `.gitignore`, comme `046_caisse_par_site.sql` (README, section F). Ordre d'exécution : **001 → 002 → 003 → 004**, chacun dans sa propre transaction et rejouable. Les copies de 001 à 003 sont identiques à celles du dépôt de B (`docs/architecture/integration_a/`).
+Les scripts sont versionnés dans `migrations/integration_b/` : le code en dépend, donc ils sont listés nominativement dans `.gitignore`, comme `046_caisse_par_site.sql` (README, section F). Ordre d'exécution : **001 → 002 → 003 → 004 → 005**, chacun dans sa propre transaction et rejouable. Les copies de 001 à 003 sont identiques à celles du dépôt de B (`docs/architecture/integration_a/`).
 
 - `001_integration_application_b.sql` : **ajouts uniquement**, rejouable, aucune colonne existante modifiée, aucun écran touché ;
 - `001_integration_application_b_annulation.sql` : retire tout ce que la migration ajoute.
@@ -56,6 +64,15 @@ Ce qu'elle ajoute : `uuid_public` et `modifie_le` (déclencheur) sur les tables 
 - `003_cloture_pv_verrou_notes.sql` (après 002) : **ajouts uniquement**, rejouable, sans DROP ; tables `pv_cloture` (instantané JSON + empreinte SHA-256), `pv_cloture_note`, `pv_cloture_perimetre` (ajout seul, déclencheurs) ; déclencheur `note_verrou_pv` sur `note` (une note utilisée par un PV clôturé ne se modifie ni ne se supprime, aucune nouvelle note sur un étudiant/matière/année clôturé) et `integration_b_note_verrou_pv` (même règle pour les notes de B). Aucune donnée existante modifiée.
 - `003_cloture_pv_verrou_notes_annulation.sql` : lève les verrous de PV et efface l'historique des clôtures — **à ne pas exécuter sans autorisation**.
 - `004_correctif_historique_groupe_dates_futures.sql` (après 001) : remplace seulement la fonction `integration_b_historiser_groupe()`. Sans ce correctif, le changement de groupe d'un étudiant dont `date_inscription` est dans le futur échoue sur la contrainte `appartenance_groupe_dates`. Une appartenance qui commence aujourd'hui ou plus tard est désormais corrigée sur place. Aucune donnée touchée.
+- `005_notifications_multi_destinataires.sql` (après 002) : ajouts sur la seule table `integration_b_notification`, rejouable. Elle ajoute :
+  - `destination` (`iipea-application-b` par défaut : les lignes existantes et `accuse_traitement` restent pour B ; `iipea-elearning`) ;
+  - les types admis par destinataire, qui remplacent la contrainte de type de 002 ;
+  - l'accusé de réception (`accuse_statut`, `accuse`, `accuse_le`) ;
+  - `relancee_le` ;
+  - un index d'envoi par destinataire.
+
+  Aucune table métier de A n'est touchée. Elle a été validée sur la base locale de test : application, rejeu, annulation, retour exact à l'état initial, réapplication. **Elle ne figure pas encore dans le paquet de livraison** `D:\livraison-integration-ab\` (scripts Neon 00/10/20/90), préparé pour 001 → 004.
+- `005_notifications_multi_destinataires_annulation.sql` : refuse s'il existe des notifications pour un autre destinataire que B ; sinon rétablit la contrainte de 002 et retire les colonnes (accusés perdus). À ne pas exécuter sans autorisation.
 - **Base de production qui a déjà reçu l'adaptation des référentiels** (`uuid_public` / `modifie_le` sur 7 tables, marqueur `integration-b:adaptation-referentiels-neon:v1`) : ne jamais y lancer `001_…_annulation.sql`, qui supprimerait des identifiants publics déjà synchronisés par B. Le retour arrière dédié est transmis hors dépôt avec la procédure de livraison.
 
 ## Notes de B dans les bulletins et PV (migrations 002 + 003)
@@ -76,23 +93,53 @@ Ce qu'elle ajoute : `uuid_public` et `modifie_le` (déclencheur) sur les tables 
 
 ## Configuration
 
-Dans `.env.local` / `.env.production` :
+Dans `.env.local` / `.env.production`, **clients de l'API** (un seul fichier pour tous) :
 
 ```
-# Fichier JSON hors dépôt : { "<kid>": "<clé publique PEM de B>" } (deux clés pendant une rotation)
-CLES_PUBLIQUES_APPLICATION_B=/chemin/vers/cles-publiques-b.json
+# Fichier JSON hors dépôt : un objet par émetteur, ses scopes accordés et ses clés publiques par kid
+CLIENTS_INTEGRATION=/chemin/vers/clients-integration.json
 ```
 
-Retirer la clé révoque l'accès de B. A ne stocke aucun secret de B.
+```json
+{
+  "iipea-application-b": {
+    "scopes": ["referentiel:read", "etudiants:read", "assiduite:read", "affectations:write", "edt:write",
+               "notes:write", "supports:write", "enseignants:write", "evaluations:write", "servicefait:write"],
+    "cles": { "b-prod-2026": "-----BEGIN PUBLIC KEY-----\n…" }
+  },
+  "iipea-elearning": {
+    "scopes": ["referentiel:read", "etudiants:read", "etudiants:contact"],
+    "cles": { "elearning-2026": "-----BEGIN PUBLIC KEY-----\n…" }
+  }
+}
+```
 
-Notifications A → B :
+- Même audience pour tous : `iipea-application-a-integration`.
+- Retirer une clé révoque l'accès (deux kids pendant une rotation). A ne stocke aucun secret de ses clients.
+- Le fichier est vérifié au premier appel : JSON lisible, scopes connus, clés publiques RSA (une clé privée est refusée), `etudiants:contact` jamais accordé à B. S'il est invalide, toutes les routes répondent 503 et l'erreur est journalisée. Les clés sont lues une fois : redémarrer après modification.
+- **Compatibilité** : l'ancienne variable `CLES_PUBLIQUES_APPLICATION_B` (fichier `{ "<kid>": "<PEM>" }`) ou `CLE_PUBLIQUE_APPLICATION_B` reste acceptée. Elle déclare B seul, avec les scopes de son contrat (jamais `etudiants:contact`). Elle est ignorée si `CLIENTS_INTEGRATION` décrit déjà `iipea-application-b`.
+
+**Notifications** A → B et A → e-learning (secrets transmis hors dépôt et hors messageries) :
 
 ```
 URL_NOTIFICATIONS_APPLICATION_B=https://{hote-b}/integration/a/notifications/
 SECRET_NOTIFICATIONS_APPLICATION_B=…   # le même secret que INTEGRATION_A_SECRETS_NOTIFICATIONS de B
+URL_NOTIFICATIONS_ELEARNING=https://iipea.tech/api/integration/v1/evenements
+SECRET_NOTIFICATIONS_ELEARNING=…       # secret du couple A ↔ e-learning
 ```
 
-Puis, à côté du serveur : `node scripts/integrationB.js tout --boucle 60` (détecteur + reprise + envoi). Premier passage : les curseurs sont posés à « maintenant », rien n'est renvoyé (B vient de tout relire). Envoi signé `X-IIPEA-Signature: t=…,v1=…` ; reprise à 1 min, 5 min, 30 min, 2 h, puis toutes les 6 h pendant 3 jours ; un refus définitif de B (400, 404, 422) arrête la reprise (statut `abandonnee`, motif conservé). Types émis : `reference_modifiee`, `appartenance_modifiee`, `accuse_traitement`.
+Puis, à côté du serveur : `node scripts/integrationB.js tout --boucle 60` (détecteur + reprise + envoi).
+
+- **Premier passage** : les curseurs sont posés à « maintenant », rien n'est renvoyé (les destinataires viennent de tout relire).
+- **Format B** (contrat A ↔ B) : `{ id_evenement, type, emis_le, donnees }`, signé `X-IIPEA-Signature: t=…,v1=…`. Types émis : `reference_modifiee`, `appartenance_modifiee`, `accuse_traitement`.
+- **Format e-learning** (étape 4) : `{ id, type, donnees }`, en-têtes `X-IIPEA-Client: iipea-application-a`, `X-IIPEA-Horodatage` et `X-IIPEA-Signature: sha256=<HMAC-SHA256 hexa de "<horodatage>.<corps brut>">`. Seul type émis : `etudiant.groupe_modifie` `{ etudiant_id, groupe_id }`, lors d'un changement de groupe. Aucune ligne n'est mise en file pour l'e-learning tant que `URL_NOTIFICATIONS_ELEARNING` est absente.
+- **Accusés de réception** : la réponse de chaque destinataire est conservée (`accuse_statut`, `accuse`, `accuse_le`).
+  - B : `recue` / `deja_recue` lus dans sa réponse `{ id_evenement, statut }`.
+  - E-learning : 202 → `recue`, 200 → `deja_recue`.
+  - Une réponse 2xx sans accusé reconnaissable est notée `sans_accuse`.
+- **Reprise** : à 1 min, 5 min, 30 min, 2 h, puis toutes les 6 h pendant 3 jours. Un refus définitif (400, 404, 422) arrête la reprise (statut `abandonnee`, motif conservé).
+- **Relance manuelle** : `node scripts/integrationB.js relancer --id <id_evenement>` ou `relancer --abandonnees [--destination iipea-elearning]`.
+- Un destinataire non configuré n'empêche pas l'autre : ses lignes restent en file, intactes. En production, une URL non https est refusée. Une redirection n'est jamais suivie.
 
 ## Tester en local
 
@@ -106,10 +153,11 @@ npm ci                                                     # versions exactes de
 # 1. Base locale de test (supprimée puis recréée : localhost et myiipea_local / myiipea_integration_b_tests seulement)
 $env:PSQL = "C:\Program Files\PostgreSQL\17\bin\psql.exe"; $env:PGPASSWORD = "<mot de passe postgres local>"
 .\tests\integration_b\preparer_base.ps1 -Schema "chemin\vers\schema_a.sql" -Base myiipea_integration_b_tests
-#    = schéma + migrations 001, 002, 003, 004 + données fictives DEMO
+#    = schéma + migrations 001, 002, 003, 004, 005 + données fictives DEMO
 
-# 2. Paire de clés et jetons LOCAUX (dossier config/secrets/integration-b-local/, ignoré par Git)
-node scripts/jetonLocalIntegrationB.js --nombre 3          # affiche la ligne CLES_PUBLIQUES_APPLICATION_B=… à copier
+# 2. Paires de clés et jetons LOCAUX (dossier config/secrets/integration-b-local/, ignoré par Git)
+node scripts/jetonLocalIntegrationB.js --nombre 3          # jetons de B ; affiche la ligne CLIENTS_INTEGRATION=… à copier
+node scripts/jetonLocalIntegrationB.js --emetteur elearning --nombre 3   # jetons de l'e-learning (contacts)
 ```
 
 `.env.local` (jamais versionné) :
@@ -123,8 +171,8 @@ DB_PASSWORD=<mot de passe postgres local>
 DB_DATABASE=myiipea_integration_b_tests
 JWT_SECRET=<valeur locale quelconque>
 API_URL=http://localhost:5173/
-CLES_PUBLIQUES_APPLICATION_B=<chemin affiché par le script de jetons>
-# Notifications A → B : laisser absentes (sinon le worker enverrait vers B)
+CLIENTS_INTEGRATION=<chemin affiché par le script de jetons>
+# Notifications A → B / e-learning : laisser absentes (sinon le worker enverrait vers B ou l'e-learning)
 ```
 
 ```powershell
@@ -133,7 +181,7 @@ npm run docs:integration-b -- --check                      # document OpenAPI à
 npm run dev                                                # puis http://localhost:5000/api/docs/
 ```
 
-Dans Swagger : bouton **Authorize**, coller un jeton produit par `node scripts/jetonLocalIntegrationB.js` (`--tous` pour les scopes d'écriture). **Un jeton ne sert qu'une fois** (anti-rejeu, réponse 401 `JETON_REJOUE`) : il faut en coller un nouveau avant chaque appel. En local, « Try it out » propose aussi les POST d'événements. Ils écrivent alors dans la base locale de test.
+Dans Swagger : bouton **Authorize**, coller un jeton produit par `node scripts/jetonLocalIntegrationB.js` (`--tous` pour les scopes d'écriture ; `--emetteur elearning` pour `/etudiants/contacts`). **Un jeton ne sert qu'une fois** (anti-rejeu, réponse 401 `JETON_REJOUE`) : il faut en coller un nouveau avant chaque appel. En local, « Try it out » propose aussi les POST d'événements. Ils écrivent alors dans la base locale de test.
 
 Si `npm run test:integration-b` s'arrête sur « Unable to deserialize cloned data » (défaut du lanceur de tests de Node quand un contrôleur écrit beaucoup sur la sortie), lancer le fichier concerné seul : `node tests/integration_b/bulletins_pv.test.js`.
 
@@ -141,11 +189,14 @@ Si `npm run test:integration-b` s'arrête sur « Unable to deserialize cloned da
 
 1. Relire la migration (ajouts uniquement) puis l'appliquer sur une **copie** de la base de production, lancer `npm run test:integration-b` sur une base locale préparée, puis l'appliquer sur Neon (production) avant de déployer le code.
 2. Fusionner `livraison/integration-a-b` (construite sur `develop_crimi`) dans `develop_crimi`, déployer. Ne pas fusionner `integration-application-b` telle quelle : elle part d'un état de septembre et ne contient ni les notes de B, ni la clôture des PV, ni Swagger.
-3. Placer le fichier des clés publiques de B (transmis par l'équipe de B, clé de **production**, différente de la clé de développement `b-dev`) hors du dépôt et renseigner `CLES_PUBLIQUES_APPLICATION_B` dans `.env.production`.
+3. Placer hors du dépôt le fichier `CLIENTS_INTEGRATION` : clé de **production** de B (`b-prod-2026`, différente de la clé de développement `b-dev`) et, quand l'e-learning est ouvert, la sienne (`elearning-2026`). Ces clés publiques sont transmises par Christopher. Renseigner `CLIENTS_INTEGRATION` dans `.env.production`. Si seule B est ouverte, l'ancienne variable `CLES_PUBLIQUES_APPLICATION_B` suffit.
 4. Vérifier : sans jeton, `GET /api/integration/v1/sante` et toute autre route refusent (401 `JETON_ABSENT`) ; avec un jeton de B, `/sante` répond 200. Documentation : `/api/docs/` (après avoir renseigné `DOCS_INTEGRATION_B_UTILISATEUR` / `DOCS_INTEGRATION_B_MOT_DE_PASSE` dans `.env.production`).
 5. Communiquer à l'équipe de B : l'URL publique de l'API, le `kid` enregistré, la date d'application de la migration.
 
 ## Reste à réaliser (blocs suivants, à planifier ensemble)
+
+- **E-learning, en attente de son contrat** (`contrat-api-elearning.yaml`, dépôt IIPEA-ELearning, non transmis à A) : noms et charges des autres événements utiles (nouvel étudiant, changement de statut d'inscription, maquette modifiée). Seul `etudiant.groupe_modifie` est fixé (étape 4). Il faut aussi confirmer que `groupe_id` désigne l'identifiant public du groupe de A, comme dans le reste de l'API.
+- **Paquet de livraison** : ajouter la migration 005 aux scripts Neon (`10_executer_migrations.sql`, contrôles 00/20, retour arrière 90) avant toute mise en production des notifications multi-destinataires.
 
 - **Décision attendue** : procédure de correction d'une note APRÈS clôture d'un PV (aujourd'hui refusée sans exception) : qui l'autorise dans A, et comment rouvrir la délibération.
 - Front-end : bouton « Clôturer le PV » (route POST ci-dessus) et affichage de la provenance dans l'écran PV React (le JSON porte déjà `source_note`, `provenance_notes`, `cloture`).

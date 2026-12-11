@@ -1,9 +1,9 @@
 {
   "openapi": "3.0.3",
   "info": {
-    "title": "MyIIPEA — API d'intégration avec l'Application B",
+    "title": "MyIIPEA — API d'intégration (Application B, e-learning)",
     "version": "0.2.0",
-    "description": "API **machine-à-machine** exposée par MyIIPEA (Application A, Node.js / Express, PostgreSQL) à\nl'**Application B** (ERP pédagogique IIPEA, Django). Elle est séparée des routes des écrans de A :\npréfixe unique `/api/integration/v1`, refus par défaut, aucun jeton d'utilisateur accepté.\n\nCette documentation décrit **ce que A implémente réellement** (version du contrat : 0.2.0).\nLe contrat de référence, plus large, est `docs/architecture/contrat-api-a-b.yaml` du dépôt de B.\n\n## Authentification\nChaque appel porte `Authorization: Bearer <jeton>`, un **JWT RS256 signé par B avec sa clé\nprivée** ; A le vérifie avec la clé publique de B, rangée dans sa configuration (A ne détient aucun\nsecret de B ; retirer la clé publique révoque B). Voir le schéma de sécurité `jetonApplicationB`.\n\n- En-tête du jeton : `alg: RS256`, `kid` (obligatoire : sélectionne la clé publique, rotation possible).\n- Revendications vérifiées : `iss = iipea-application-b`, `aud = iipea-application-a-integration`,\n  `exp`, `iat` et `jti` obligatoires, `scope` (liste séparée par des espaces).\n- **Un jeton ne sert qu'une fois** : A enregistre chaque `jti` jusqu'à son expiration et refuse un\n  rejeu (401 `JETON_REJOUE`). B signe donc un jeton par requête (durée prévue : 5 minutes).\n- Scopes : `referentiel:read`, `etudiants:read`, `assiduite:read` (lectures) ;\n  `affectations:write`, `notes:write`, `edt:write`, `supports:write`, `enseignants:write`,\n  `evaluations:write`, `servicefait:write` (événements). Le scope requis est indiqué sur chaque route\n  (extension `x-scope-requis`). `/sante` et `/evenements/{id_reception}` exigent seulement un jeton valide.\n\nExemple de charge utile (fictive) :\n```json\n{ \"iss\": \"iipea-application-b\", \"aud\": \"iipea-application-a-integration\",\n  \"iat\": 1793174400, \"exp\": 1793174700, \"jti\": \"4f9c2d1e-6b7a-4c3d-9e8f-0a1b2c3d4e5f\",\n  \"scope\": \"referentiel:read etudiants:read\" }\n```\n\n## Conventions\n- JSON UTF-8 ; dates `AAAA-MM-JJ` ; dates-heures ISO 8601 en UTC.\n- Identifiants : **UUID publics** de A (`uuid_public`), jamais ses clés internes.\n- **Minimisation** : aucun contact, mot de passe, donnée financière ni taux horaire n'est exposé.\n  Les étudiants sans matricule IIPEA ne sont pas exposés.\n- **Erreurs** : `application/problem+json` (RFC 9457) `{ title, status, code, reessayable }`.\n  `reessayable: true` : B peut retenter plus tard avec la même requête.\n  Exception : un corps JSON mal formé est refusé (400) par le serveur Express avant la route, au format\n  `{ \"success\": false, \"message\": … }`.\n- **Lectures paginées** : `limite` (1 à 500, 200 par défaut) et `curseur` opaque ; la réponse donne\n  `curseur_suivant` (`null` sur la dernière page). Tri stable (date de modification, identifiant).\n- **Lecture différentielle** : `modifie_depuis` renvoie les objets créés ou modifiés depuis cette date\n  (bornée incluse) ; les objets supprimés se lisent dans `/suppressions`. B rejoue avec un chevauchement.\n- **ETag** : chaque page renvoie un `ETag` ; renvoyé en `If-None-Match`, il donne 304 si la page n'a\n  pas changé.\n- **Filtres** : identifiants publics comparés à un champ de l'objet. Un filtre sans objet pour la\n  ressource renvoie une liste vide ; seuls les filtres utiles sont listés sur chaque route.\n- **Idempotence des événements** : en-tête `Idempotency-Key` (recommandé : `type:reference:version`).\n  Même clé et même contenu : l'accusé initial est renvoyé, sans nouvel effet. Même clé, contenu\n  différent : 409.\n- **Débit** : limiteur global des routes `/api/*` de A (réponse 429 au format `{ success, message }`).\n- Une route inconnue sous le préfixe répond 404 `INTROUVABLE` (sans authentification).\n\n## Notifications A → B (hors de cette API)\nA **émet** aussi des notifications vers B : `POST https://{hote-b}/integration/a/notifications/`,\nJSON `{ identifiant, type, … }`, signé par `X-IIPEA-Signature: t=<horodatage Unix>,v1=<HMAC-SHA256\nhexa de \"<t>.<corps brut>\">` avec un secret partagé. Types : `reference_modifiee`,\n`appartenance_modifiee`, `accuse_traitement`. Ce sont des routes **de B** : elles sont décrites\ndans le contrat (`webhooks`), pas ici.\n\n## Environnements\nCette page est servie par le serveur qui la publie ; le serveur « relatif » ci-dessous désigne donc\nl'instance consultée. La production (`https://myiipea.ci/api/integration/v1`) ne répondra qu'après le\ndéploiement de l'intégration et l'application de ses migrations.",
+    "description": "API **machine-à-machine** exposée par MyIIPEA (Application A, Node.js / Express, PostgreSQL) à ses\nclients déclarés : l'**Application B** (ERP pédagogique IIPEA, Django) et l'**e-learning** IIPEA. Elle\nest séparée des routes des écrans de A : préfixe unique `/api/integration/v1`, refus par défaut,\naucun jeton d'utilisateur accepté. Chaque client n'a accès qu'aux scopes qui lui sont accordés.\n\nCette documentation décrit **ce que A implémente réellement** (version du contrat : 0.2.0).\nLe contrat de référence, plus large, est `docs/architecture/contrat-api-a-b.yaml` du dépôt de B.\n\n## Authentification\nChaque appel porte `Authorization: Bearer <jeton>`, un **JWT RS256 signé par le client avec sa clé\nprivée** ; A le vérifie avec la clé publique de ce client, rangée dans sa configuration (A ne détient\naucun secret de ses clients ; retirer une clé publique révoque l'accès). Voir le schéma de sécurité\n`jetonMachine`.\n\n- En-tête du jeton : `alg: RS256`, `kid` (obligatoire : sélectionne la clé publique, rotation possible).\n- Revendications vérifiées : `iss` = émetteur déclaré du client, `aud = iipea-application-a-integration`\n  (la même pour tous), `exp`, `iat` et `jti` obligatoires, `scope` (liste séparée par des espaces).\n- **Un jeton ne sert qu'une fois** : A enregistre chaque `jti` (par émetteur) jusqu'à son expiration et\n  refuse un rejeu (401 `JETON_REJOUE`). Le client signe donc un jeton par requête (durée prévue : 5 minutes).\n- **Scopes effectifs = scopes demandés dans le jeton ET accordés au client** par A ; un scope demandé\n  mais non accordé est ignoré (403 `SCOPE_INSUFFISANT` sur la route qui l'exige).\n- Scopes : `referentiel:read`, `etudiants:read`, `assiduite:read` (lectures) ;\n  `etudiants:contact` (contacts des étudiants) ; `affectations:write`, `notes:write`, `edt:write`,\n  `supports:write`, `enseignants:write`, `evaluations:write`, `servicefait:write` (événements). Le scope\n  requis est indiqué sur chaque route (extension `x-scope-requis`). `/sante` exige seulement un jeton valide.\n- Routes réservées (extension `x-clients-autorises`) : les événements B → A et leurs accusés ne sont\n  acceptés que de `iipea-application-b` (autre client : 403 `CLIENT_NON_AUTORISE`).\n\n| Client | Émetteur (`iss`) | Scopes accordés |\n|---|---|---|\n| ERP pédagogique (B) | `iipea-application-b` | lectures, `assiduite:read`, événements — **jamais** `etudiants:contact` (contrat A ↔ B) |\n| E-learning | `iipea-elearning` | `referentiel:read`, `etudiants:read`, `etudiants:contact` |\n\nLes scopes accordés sont fixés par la configuration de A (`CLIENTS_INTEGRATION`) ; le tableau donne\nla configuration prévue.\n\nExemple de charge utile (fictive) :\n```json\n{ \"iss\": \"iipea-application-b\", \"aud\": \"iipea-application-a-integration\",\n  \"iat\": 1793174400, \"exp\": 1793174700, \"jti\": \"4f9c2d1e-6b7a-4c3d-9e8f-0a1b2c3d4e5f\",\n  \"scope\": \"referentiel:read etudiants:read\" }\n```\n\n## Conventions\n- JSON UTF-8 ; dates `AAAA-MM-JJ` ; dates-heures ISO 8601 en UTC.\n- Identifiants : **UUID publics** de A (`uuid_public`), jamais ses clés internes.\n- **Minimisation** : aucun mot de passe, donnée financière ni taux horaire n'est exposé. Les contacts\n  (e-mail, téléphone de l'étudiant) ne figurent que dans `/etudiants/contacts`, scope\n  `etudiants:contact` ; jamais de contact ni d'adresse des parents, ni de pièce d'identité.\n  Les étudiants sans matricule IIPEA ne sont pas exposés.\n- **Erreurs** : `application/problem+json` (RFC 9457) `{ title, status, code, reessayable }`.\n  `reessayable: true` : B peut retenter plus tard avec la même requête.\n  Exception : un corps JSON mal formé est refusé (400) par le serveur Express avant la route, au format\n  `{ \"success\": false, \"message\": … }`.\n- **Lectures paginées** : `limite` (1 à 500, 200 par défaut) et `curseur` opaque ; la réponse donne\n  `curseur_suivant` (`null` sur la dernière page). Tri stable (date de modification, identifiant).\n- **Lecture différentielle** : `modifie_depuis` renvoie les objets créés ou modifiés depuis cette date\n  (bornée incluse) ; les objets supprimés se lisent dans `/suppressions`. B rejoue avec un chevauchement.\n- **ETag** : chaque page renvoie un `ETag` ; renvoyé en `If-None-Match`, il donne 304 si la page n'a\n  pas changé.\n- **Filtres** : identifiants publics comparés à un champ de l'objet. Un filtre sans objet pour la\n  ressource renvoie une liste vide ; seuls les filtres utiles sont listés sur chaque route.\n- **Idempotence des événements** : en-tête `Idempotency-Key` (recommandé : `type:reference:version`).\n  Même clé et même contenu : l'accusé initial est renvoyé, sans nouvel effet. Même clé, contenu\n  différent : 409.\n- **Débit** : limiteur global des routes `/api/*` de A (réponse 429 au format `{ success, message }`).\n- Une route inconnue sous le préfixe répond 404 `INTROUVABLE` (sans authentification).\n\n## Notifications émises par A (hors de cette API)\nA **émet** aussi de simples avis signés (HMAC-SHA256, un secret par couple d'applications) ; le\ndestinataire relit ensuite le détail sur cette API. Ce sont des routes **des destinataires** : elles\nne sont pas décrites ici.\n\n- **Application B** : `POST https://{hote-b}/integration/a/notifications/`, JSON\n  `{ id_evenement, type, emis_le, donnees }`, en-tête `X-IIPEA-Signature: t=<horodatage Unix>,v1=<HMAC-SHA256\n  hexa de \"<t>.<corps brut>\">`. Types : `reference_modifiee`, `appartenance_modifiee`,\n  `accuse_traitement` (contrat A ↔ B, `webhooks`). Accusé attendu : 200 `{ id_evenement, statut }`.\n- **E-learning** : `POST https://{hote-elearning}/api/integration/v1/evenements`, JSON\n  `{ id, type, donnees }`, en-têtes `X-IIPEA-Client: iipea-application-a`, `X-IIPEA-Horodatage:\n  <secondes Unix>`, `X-IIPEA-Signature: sha256=<HMAC-SHA256 hexa de \"<horodatage>.<corps brut>\">`. Type\n  émis : `etudiant.groupe_modifie` (`donnees` : `etudiant_id`, `groupe_id`). Accusé : 202 reçu,\n  200 déjà reçu.\n- Un même avis garde son identifiant à chaque essai (le destinataire ignore un doublon). Sans réponse\n  2xx : nouvel essai à 1 min, 5 min, 30 min, 2 h puis toutes les 6 h pendant 3 jours ; 400, 404 ou\n  422 arrêtent la reprise. A conserve l'accusé de réception de chaque avis.\n\n## Environnements\nCette page est servie par le serveur qui la publie ; le serveur « relatif » ci-dessous désigne donc\nl'instance consultée. La production (`https://myiipea.ci/api/integration/v1`) ne répondra qu'après le\ndéploiement de l'intégration et l'application de ses migrations.",
     "contact": {
       "name": "Équipe MyIIPEA (Application A)"
     }
@@ -32,6 +32,10 @@
       "description": "Étudiants et appartenances aux groupes, données minimisées (scope `etudiants:read`)."
     },
     {
+      "name": "Contacts des étudiants",
+      "description": "E-mail et téléphone des étudiants (scope `etudiants:contact`, accordé à l'e-learning seulement)."
+    },
+    {
       "name": "Assiduité",
       "description": "Résumé de présence lu dans l'application d'assiduité (scope `assiduite:read`)."
     },
@@ -51,11 +55,11 @@
           "Santé"
         ],
         "summary": "État de l'API",
-        "description": "Vérifie que l'API répond et que le jeton de B est accepté. **Jeton valide requis**, aucun scope particulier. Aucun accès à la base hors contrôle du jeton.",
+        "description": "Vérifie que l'API répond et que le jeton du client est accepté. **Jeton valide requis**, aucun scope particulier. Aucun accès à la base hors contrôle du jeton. 503 si la configuration des clients de A est invalide.",
         "operationId": "sante",
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "responses": {
@@ -76,6 +80,9 @@
           },
           "401": {
             "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "503": {
+            "$ref": "#/components/responses/Indisponible"
           }
         }
       }
@@ -90,7 +97,7 @@
         "x-scope-requis": "referentiel:read",
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -188,7 +195,7 @@
         "x-scope-requis": "referentiel:read",
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -280,7 +287,7 @@
         "x-scope-requis": "referentiel:read",
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -372,7 +379,7 @@
         "x-scope-requis": "referentiel:read",
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -462,7 +469,7 @@
         "x-scope-requis": "referentiel:read",
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -553,7 +560,7 @@
         "x-scope-requis": "referentiel:read",
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -647,7 +654,7 @@
         "x-scope-requis": "referentiel:read",
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -752,7 +759,7 @@
         "x-scope-requis": "referentiel:read",
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -851,7 +858,7 @@
         "x-scope-requis": "referentiel:read",
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -949,7 +956,7 @@
         "x-scope-requis": "referentiel:read",
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -1007,7 +1014,7 @@
         "x-scope-requis": "referentiel:read",
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -1129,7 +1136,7 @@
         "x-scope-requis": "referentiel:read",
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -1216,11 +1223,11 @@
           "Étudiants"
         ],
         "summary": "Étudiants",
-        "description": "Étudiants de A, **données minimisées** : identifiant public, matricule IIPEA, nom, prénoms, statut d'inscription. Aucun contact, aucune donnée financière. Un étudiant sans matricule IIPEA n'est pas exposé. Données personnelles : usage réservé à l'Application B.\n\n**Scope requis : `etudiants:read`.**\n\nPagination par curseur, lecture différentielle (`modifie_depuis`) et `ETag` / `If-None-Match` : voir la description générale.",
+        "description": "Étudiants de A, **données minimisées** : identifiant public, matricule IIPEA, nom, prénoms, statut d'inscription. Aucun contact, aucune donnée financière. Un étudiant sans matricule IIPEA n'est pas exposé. Données personnelles : usage réservé aux clients déclarés (B, e-learning).\n\n**Scope requis : `etudiants:read`.**\n\nPagination par curseur, lecture différentielle (`modifie_depuis`) et `ETag` / `If-None-Match` : voir la description générale.",
         "x-scope-requis": "etudiants:read",
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -1308,6 +1315,102 @@
         "operationId": "lire_etudiants"
       }
     },
+    "/etudiants/contacts": {
+      "get": {
+        "tags": [
+          "Contacts des étudiants"
+        ],
+        "summary": "Contacts des étudiants",
+        "description": "E-mail et téléphone de chaque étudiant, pour que l'e-learning crée son compte et lui envoie un lien d'activation. **Accordé à l'e-learning seulement** (le contrat A ↔ B exclut les contacts : A refuse de configurer ce scope pour B).\n\n- `email` : adresse institutionnelle (colonne `email`), sinon adresse personnelle (`email_personnel`) ; `null` si aucune.\n- `telephone` : `telephone`, sinon `contact_etudiant` ; `null` si aucun.\n- Jamais : mot de passe, contacts ou adresses des parents, pièces d'identité, paiements.\n\nMême population et mêmes identifiants que `/etudiants` (un étudiant sans matricule IIPEA n'est pas exposé). Chaque lecture est journalisée par A (client, nombre d'étudiants ; jamais les valeurs).\n\n**Scope requis : `etudiants:contact`.**\n\nPagination par curseur, lecture différentielle (`modifie_depuis`) et `ETag` / `If-None-Match` : voir la description générale.",
+        "x-scope-requis": "etudiants:contact",
+        "security": [
+          {
+            "jetonMachine": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Limite"
+          },
+          {
+            "$ref": "#/components/parameters/Curseur"
+          },
+          {
+            "$ref": "#/components/parameters/ModifieDepuis"
+          },
+          {
+            "$ref": "#/components/parameters/IfNoneMatch"
+          },
+          {
+            "$ref": "#/components/parameters/FiltreMatriculeIipea"
+          },
+          {
+            "$ref": "#/components/parameters/FiltreGroupeIdEtudiants"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Une page de résultats.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/PageBase"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "elements": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/ContactEtudiant"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "example": {
+                  "elements": [
+                    {
+                      "id": "0b3f5c2e-4d6a-4f1b-9c8e-1a2b3c4d5e10",
+                      "matricule_iipea": "DEMO-2026-0001",
+                      "email": "etudiant.demo@exemple.ci",
+                      "telephone": "+2250700000000",
+                      "modifie_le": "2026-10-27T08:00:00.000000Z"
+                    }
+                  ],
+                  "curseur_suivant": null,
+                  "genere_le": "2026-10-27T08:00:05.123Z"
+                }
+              }
+            }
+          },
+          "304": {
+            "$ref": "#/components/responses/NonModifie"
+          },
+          "400": {
+            "$ref": "#/components/responses/RequeteInvalide"
+          },
+          "401": {
+            "$ref": "#/components/responses/NonAuthentifie"
+          },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
+          "503": {
+            "$ref": "#/components/responses/Indisponible"
+          }
+        },
+        "operationId": "lire_etudiants/contacts"
+      }
+    },
     "/appartenances": {
       "get": {
         "tags": [
@@ -1318,7 +1421,7 @@
         "x-scope-requis": "etudiants:read",
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -1417,7 +1520,7 @@
         "x-scope-requis": "assiduite:read",
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -1530,12 +1633,15 @@
           "Événements B → A"
         ],
         "summary": "Recevoir une affectation publiée",
-        "description": "Affectation d'un enseignant de B à un module (matière), un groupe et une année de A. B est l'unique source des affectations. Intégrée immédiatement dans `integration_b_affectation` (version en vigueur) et `integration_b_affectation_version` (historique).\n\n- version supérieure à celle en vigueur : mise à jour ;\n- `donnees.active: false` : retrait (conservée, inactive, jamais supprimée) ;\n- version inférieure ou égale : accusé `rejete`, code `VERSION_OBSOLETE` ;\n- module, groupe ou année inconnus, ou module hors de la maquette du groupe : accusé `rejete` (`MODULE_INCONNU`, `GROUPE_INCONNU`, `AUTRE`).\n\n**Scope requis : `affectations:write`.** Type attendu dans le corps : `affectation_publiee`.",
+        "description": "Affectation d'un enseignant de B à un module (matière), un groupe et une année de A. B est l'unique source des affectations. Intégrée immédiatement dans `integration_b_affectation` (version en vigueur) et `integration_b_affectation_version` (historique).\n\n- version supérieure à celle en vigueur : mise à jour ;\n- `donnees.active: false` : retrait (conservée, inactive, jamais supprimée) ;\n- version inférieure ou égale : accusé `rejete`, code `VERSION_OBSOLETE` ;\n- module, groupe ou année inconnus, ou module hors de la maquette du groupe : accusé `rejete` (`MODULE_INCONNU`, `GROUPE_INCONNU`, `AUTRE`).\n\n**Scope requis : `affectations:write`.** Type attendu dans le corps : `affectation_publiee`. **Réservé à l'Application B** (`iipea-application-b`) : un autre client reçoit 403 `CLIENT_NON_AUTORISE`.",
         "operationId": "recevoir_affectation_publiee",
         "x-scope-requis": "affectations:write",
+        "x-clients-autorises": [
+          "iipea-application-b"
+        ],
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -1662,12 +1768,15 @@
           "Événements B → A"
         ],
         "summary": "Recevoir un lot de notes validé",
-        "description": "Lot de notes visé par l'autorité académique de B, pour une composante (`note1`, `note2`, `partiel`) d'un module, d'un groupe et d'une année. Intégré immédiatement dans `integration_b_lot_notes` / `integration_b_note`.\n\n- lot entier rejeté si aucune affectation **active** du même enseignant n'a été publiée sur ce module, ce groupe et cette année (`AFFECTATION_INCONNUE`), si le semestre diffère de celui de l'affectation (`AUTRE`) ou si la version est obsolète (`VERSION_OBSOLETE`) ;\n- refus **ligne par ligne** (les autres lignes sont intégrées, accusé `rejete_partiellement`) : `MATRICULE_INCONNU`, `ETUDIANT_HORS_GROUPE`, `VALEUR_HORS_BAREME`, `NOTE_VERROUILLEE` (note verrouillée par A ou couverte par un PV clôturé) ;\n- chaque version est conservée ; la plus récente acceptée devient « officielle ».\n\nAucune moyenne n'est envoyée par B : A la recalcule avec ses propres règles.\n\n**Scope requis : `notes:write`.** Type attendu dans le corps : `notes_validees`.",
+        "description": "Lot de notes visé par l'autorité académique de B, pour une composante (`note1`, `note2`, `partiel`) d'un module, d'un groupe et d'une année. Intégré immédiatement dans `integration_b_lot_notes` / `integration_b_note`.\n\n- lot entier rejeté si aucune affectation **active** du même enseignant n'a été publiée sur ce module, ce groupe et cette année (`AFFECTATION_INCONNUE`), si le semestre diffère de celui de l'affectation (`AUTRE`) ou si la version est obsolète (`VERSION_OBSOLETE`) ;\n- refus **ligne par ligne** (les autres lignes sont intégrées, accusé `rejete_partiellement`) : `MATRICULE_INCONNU`, `ETUDIANT_HORS_GROUPE`, `VALEUR_HORS_BAREME`, `NOTE_VERROUILLEE` (note verrouillée par A ou couverte par un PV clôturé) ;\n- chaque version est conservée ; la plus récente acceptée devient « officielle ».\n\nAucune moyenne n'est envoyée par B : A la recalcule avec ses propres règles.\n\n**Scope requis : `notes:write`.** Type attendu dans le corps : `notes_validees`. **Réservé à l'Application B** (`iipea-application-b`) : un autre client reçoit 403 `CLIENT_NON_AUTORISE`.",
         "operationId": "recevoir_notes_validees",
         "x-scope-requis": "notes:write",
+        "x-clients-autorises": [
+          "iipea-application-b"
+        ],
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -1814,12 +1923,15 @@
           "Événements B → A"
         ],
         "summary": "Recevoir un emploi du temps publié",
-        "description": "Événement `edt_publie`. **Enregistré mais pas encore intégré par A** dans cette version : A contrôle seulement que le corps est un objet JSON dont `type` vaut `edt_publie`, l'enregistre (statut `recu`) et répond 202. Le contenu de `donnees` suit le contrat d'intégration v0.2 de B ; A ne le valide pas encore. B peut relire l'accusé par `GET /evenements/{id_reception}`.\n\n**Scope requis : `edt:write`.** Type attendu dans le corps : `edt_publie`.",
+        "description": "Événement `edt_publie`. **Enregistré mais pas encore intégré par A** dans cette version : A contrôle seulement que le corps est un objet JSON dont `type` vaut `edt_publie`, l'enregistre (statut `recu`) et répond 202. Le contenu de `donnees` suit le contrat d'intégration v0.2 de B ; A ne le valide pas encore. B peut relire l'accusé par `GET /evenements/{id_reception}`.\n\n**Scope requis : `edt:write`.** Type attendu dans le corps : `edt_publie`. **Réservé à l'Application B** (`iipea-application-b`) : un autre client reçoit 403 `CLIENT_NON_AUTORISE`.",
         "operationId": "recevoir_edt_publie",
         "x-scope-requis": "edt:write",
+        "x-clients-autorises": [
+          "iipea-application-b"
+        ],
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -1883,12 +1995,15 @@
           "Événements B → A"
         ],
         "summary": "Recevoir un support de cours publié",
-        "description": "Événement `support_publie`. **Enregistré mais pas encore intégré par A** dans cette version : A contrôle seulement que le corps est un objet JSON dont `type` vaut `support_publie`, l'enregistre (statut `recu`) et répond 202. Le contenu de `donnees` suit le contrat d'intégration v0.2 de B ; A ne le valide pas encore. B peut relire l'accusé par `GET /evenements/{id_reception}`.\n\n**Scope requis : `supports:write`.** Type attendu dans le corps : `support_publie`.",
+        "description": "Événement `support_publie`. **Enregistré mais pas encore intégré par A** dans cette version : A contrôle seulement que le corps est un objet JSON dont `type` vaut `support_publie`, l'enregistre (statut `recu`) et répond 202. Le contenu de `donnees` suit le contrat d'intégration v0.2 de B ; A ne le valide pas encore. B peut relire l'accusé par `GET /evenements/{id_reception}`.\n\n**Scope requis : `supports:write`.** Type attendu dans le corps : `support_publie`. **Réservé à l'Application B** (`iipea-application-b`) : un autre client reçoit 403 `CLIENT_NON_AUTORISE`.",
         "operationId": "recevoir_support_publie",
         "x-scope-requis": "supports:write",
+        "x-clients-autorises": [
+          "iipea-application-b"
+        ],
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -1952,12 +2067,15 @@
           "Événements B → A"
         ],
         "summary": "Recevoir une fiche enseignant",
-        "description": "Événement `fiche_enseignant`. **Enregistré mais pas encore intégré par A** dans cette version : A contrôle seulement que le corps est un objet JSON dont `type` vaut `fiche_enseignant`, l'enregistre (statut `recu`) et répond 202. Le contenu de `donnees` suit le contrat d'intégration v0.2 de B ; A ne le valide pas encore. B peut relire l'accusé par `GET /evenements/{id_reception}`.\n\n**Scope requis : `enseignants:write`.** Type attendu dans le corps : `fiche_enseignant`.",
+        "description": "Événement `fiche_enseignant`. **Enregistré mais pas encore intégré par A** dans cette version : A contrôle seulement que le corps est un objet JSON dont `type` vaut `fiche_enseignant`, l'enregistre (statut `recu`) et répond 202. Le contenu de `donnees` suit le contrat d'intégration v0.2 de B ; A ne le valide pas encore. B peut relire l'accusé par `GET /evenements/{id_reception}`.\n\n**Scope requis : `enseignants:write`.** Type attendu dans le corps : `fiche_enseignant`. **Réservé à l'Application B** (`iipea-application-b`) : un autre client reçoit 403 `CLIENT_NON_AUTORISE`.",
         "operationId": "recevoir_fiche_enseignant",
         "x-scope-requis": "enseignants:write",
+        "x-clients-autorises": [
+          "iipea-application-b"
+        ],
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -2021,12 +2139,15 @@
           "Événements B → A"
         ],
         "summary": "Recevoir une campagne d'évaluation",
-        "description": "Événement `campagne_evaluation`. **Enregistré mais pas encore intégré par A** dans cette version : A contrôle seulement que le corps est un objet JSON dont `type` vaut `campagne_evaluation`, l'enregistre (statut `recu`) et répond 202. Le contenu de `donnees` suit le contrat d'intégration v0.2 de B ; A ne le valide pas encore. B peut relire l'accusé par `GET /evenements/{id_reception}`.\n\n**Scope requis : `evaluations:write`.** Type attendu dans le corps : `campagne_evaluation`.",
+        "description": "Événement `campagne_evaluation`. **Enregistré mais pas encore intégré par A** dans cette version : A contrôle seulement que le corps est un objet JSON dont `type` vaut `campagne_evaluation`, l'enregistre (statut `recu`) et répond 202. Le contenu de `donnees` suit le contrat d'intégration v0.2 de B ; A ne le valide pas encore. B peut relire l'accusé par `GET /evenements/{id_reception}`.\n\n**Scope requis : `evaluations:write`.** Type attendu dans le corps : `campagne_evaluation`. **Réservé à l'Application B** (`iipea-application-b`) : un autre client reçoit 403 `CLIENT_NON_AUTORISE`.",
         "operationId": "recevoir_campagne_evaluation",
         "x-scope-requis": "evaluations:write",
+        "x-clients-autorises": [
+          "iipea-application-b"
+        ],
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -2090,12 +2211,15 @@
           "Événements B → A"
         ],
         "summary": "Recevoir un service fait validé",
-        "description": "Événement `service_fait_valide`. **Enregistré mais pas encore intégré par A** dans cette version : A contrôle seulement que le corps est un objet JSON dont `type` vaut `service_fait_valide`, l'enregistre (statut `recu`) et répond 202. Le contenu de `donnees` suit le contrat d'intégration v0.2 de B ; A ne le valide pas encore. B peut relire l'accusé par `GET /evenements/{id_reception}`.\n\n**Scope requis : `servicefait:write`.** Type attendu dans le corps : `service_fait_valide`.",
+        "description": "Événement `service_fait_valide`. **Enregistré mais pas encore intégré par A** dans cette version : A contrôle seulement que le corps est un objet JSON dont `type` vaut `service_fait_valide`, l'enregistre (statut `recu`) et répond 202. Le contenu de `donnees` suit le contrat d'intégration v0.2 de B ; A ne le valide pas encore. B peut relire l'accusé par `GET /evenements/{id_reception}`.\n\n**Scope requis : `servicefait:write`.** Type attendu dans le corps : `service_fait_valide`. **Réservé à l'Application B** (`iipea-application-b`) : un autre client reçoit 403 `CLIENT_NON_AUTORISE`.",
         "operationId": "recevoir_service_fait_valide",
         "x-scope-requis": "servicefait:write",
+        "x-clients-autorises": [
+          "iipea-application-b"
+        ],
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -2159,11 +2283,14 @@
           "Accusés"
         ],
         "summary": "Accusé de réception d'un événement",
-        "description": "Relit l'accusé d'un événement reçu (identifiant `id_reception` renvoyé à la réception). **Jeton valide requis**, aucun scope particulier.",
+        "description": "Relit l'accusé d'un événement reçu (identifiant `id_reception` renvoyé à la réception). **Jeton valide requis**, aucun scope particulier. **Réservé à l'Application B** (autre client : 403 `CLIENT_NON_AUTORISE`).",
         "operationId": "lire_accuse",
+        "x-clients-autorises": [
+          "iipea-application-b"
+        ],
         "security": [
           {
-            "jetonApplicationB": []
+            "jetonMachine": []
           }
         ],
         "parameters": [
@@ -2201,6 +2328,9 @@
           "401": {
             "$ref": "#/components/responses/NonAuthentifie"
           },
+          "403": {
+            "$ref": "#/components/responses/ScopeInsuffisant"
+          },
           "404": {
             "$ref": "#/components/responses/Introuvable"
           },
@@ -2213,11 +2343,11 @@
   },
   "components": {
     "securitySchemes": {
-      "jetonApplicationB": {
+      "jetonMachine": {
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "JWT RS256 signé par l'Application B avec sa clé privée, à usage unique. En-tête : `kid` obligatoire. Revendications : `iss` = `iipea-application-b`, `aud` = `iipea-application-a-integration`, `iat`, `exp`, `jti` (unique) et `scope`. Un jeton déjà présenté est refusé (`JETON_REJOUE`) : dans « Try it out », coller un jeton neuf pour chaque appel. Aucun jeton d'utilisateur de A n'est accepté."
+        "description": "JWT RS256 signé par un client déclaré (Application B, e-learning) avec sa clé privée, à usage unique. En-tête : `kid` obligatoire. Revendications : `iss` = émetteur du client (`iipea-application-b`, `iipea-elearning`), `aud` = `iipea-application-a-integration`, `iat`, `exp`, `jti` (unique) et `scope`. Un jeton déjà présenté est refusé (`JETON_REJOUE`) : dans « Try it out », coller un jeton neuf pour chaque appel. Aucun jeton d'utilisateur de A n'est accepté."
       }
     },
     "headers": {
@@ -2410,7 +2540,7 @@
         }
       },
       "ScopeInsuffisant": {
-        "description": "Le jeton n'a pas le scope requis par la route (`SCOPE_INSUFFISANT`).",
+        "description": "Le jeton n'a pas le scope requis par la route, ou ce scope n'est pas accordé au client (`SCOPE_INSUFFISANT`) ; ou la route est réservée à un autre client (`CLIENT_NON_AUTORISE`).",
         "content": {
           "application/problem+json": {
             "schema": {
@@ -3063,6 +3193,37 @@
           "actif": {
             "type": "boolean",
             "description": "Toujours `true` dans cette version : un objet retiré de A apparaît dans `/suppressions`."
+          },
+          "modifie_le": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Dernière modification dans A (UTC). Sert à `modifie_depuis` et au tri des pages."
+          }
+        }
+      },
+      "ContactEtudiant": {
+        "type": "object",
+        "description": "Contacts de l'étudiant lui-même : jamais ceux des parents, ni mot de passe, pièce d'identité ou paiement.",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Identifiant public (le même que dans `/etudiants`)."
+          },
+          "matricule_iipea": {
+            "type": "string",
+            "description": "Matricule IIPEA, clé de rapprochement."
+          },
+          "email": {
+            "type": "string",
+            "description": "E-mail institutionnel, sinon personnel ; `null` si aucun.",
+            "format": "email",
+            "nullable": true
+          },
+          "telephone": {
+            "type": "string",
+            "description": "Téléphone de l'étudiant (`telephone`, sinon `contact_etudiant`) ; `null` si aucun.",
+            "nullable": true
           },
           "modifie_le": {
             "type": "string",

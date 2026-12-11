@@ -2,7 +2,8 @@
 //  Tests : notifications signées A → B (migration 002, services/integrationB/notifications.js)
 //    - détecteur : reference_modifiee (modification, désactivation) et appartenance_modifiee
 //    - dédoublonnage : un second passage ne remet rien en file
-//    - envoi signé HMAC (vérifié indépendamment, comme B), reprise sur erreur, abandon sur refus
+//    - envoi signé HMAC (vérifié indépendamment, comme B), accusé de B enregistré (migration 005),
+//      reprise sur erreur, abandon sur refus
 //  Un faux serveur B local reçoit les notifications. Base de TESTS locale (voir outils.js).
 // ============================================================================
 
@@ -51,9 +52,11 @@ before(async () => {
     let corps = '';
     req.on('data', (morceau) => { corps += morceau; });
     req.on('end', () => {
-      recues.push({ signatureValide: signatureValide(req.headers['x-iipea-signature'], corps), corps: JSON.parse(corps) });
+      const json = JSON.parse(corps);
+      recues.push({ signatureValide: signatureValide(req.headers['x-iipea-signature'], corps), corps: json });
+      // Comme B (apps/integration/views.py::notifications_a) : 200 { id_evenement, statut }.
       res.writeHead(reponseB, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ statut: 'recue' }));
+      res.end(JSON.stringify({ id_evenement: json.id_evenement, statut: 'recue' }));
     });
   });
   await new Promise((resolve) => { fauxB.listen(0, resolve); });
@@ -110,6 +113,9 @@ test('envoi : signature HMAC valide, enveloppe du contrat, statut « envoyee »'
   }
   assert.equal(new Set(recues.map((r) => r.corps.id_evenement)).size, recues.length);
   assert.equal((await enFile('reference_modifiee')).length, 0);
+  const { rows: accuses } = await pool.query(
+    "SELECT DISTINCT destination, accuse_statut, accuse_le IS NOT NULL AS date FROM integration_b_notification WHERE statut = 'envoyee'");
+  assert.deepEqual(accuses, [{ destination: 'iipea-application-b', accuse_statut: 'recue', date: true }]);
   assert.equal((await notifications.envoyerEnAttente()).envoyees, 0);  // rien de dû : pas de renvoi
 });
 

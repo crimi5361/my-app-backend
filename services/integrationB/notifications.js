@@ -1,15 +1,30 @@
 // ============================================================================
-//  Notifications signées A → B (contrat v0.2, `webhooks` ; sécurité `signatureNotification`)
+//  Notifications signées A → destinataires (Application B, e-learning)
 //
-//  - File `integration_b_notification` (migration 002) : une notification n'est mise en file
-//    qu'une fois (`cle_dedoublonnage`) ; son `id_evenement` est stable, B ignore un rejeu.
-//  - Envoi : POST JSON vers URL_NOTIFICATIONS_APPLICATION_B, en-tête
-//    `X-IIPEA-Signature: t=<horodatage Unix>,v1=<HMAC-SHA256 hexa de "<t>.<corps brut>">`
-//    avec SECRET_NOTIFICATIONS_APPLICATION_B. Le secret n'est jamais journalisé.
-//  - Reprise : tant que B ne répond pas 2xx, nouvel essai à 1 min, 5 min, 30 min, 2 h, puis
-//    toutes les 6 h, pendant 3 jours ; un refus définitif de B (400, 404, 422) arrête la reprise.
+//  - File `integration_b_notification` (migrations 002 et 005) : une notification n'est mise en
+//    file qu'une fois (`cle_dedoublonnage`) ; son `id_evenement` est stable, le destinataire
+//    ignore un rejeu. Chaque ligne a un destinataire (`destination`, B par défaut).
+//  - Application B (contrat A ↔ B v0.2, `webhooks`, sécurité `signatureNotification`) :
+//    POST JSON { id_evenement, type, emis_le, donnees } vers URL_NOTIFICATIONS_APPLICATION_B,
+//    `X-IIPEA-Signature: t=<horodatage Unix>,v1=<HMAC-SHA256 hexa de "<t>.<corps brut>">` avec
+//    SECRET_NOTIFICATIONS_APPLICATION_B. Accusé de B : 200 { id_evenement, statut: recue | deja_recue }.
+//  - E-learning (étape 4 du document de Christopher) : POST JSON { id, type, donnees } vers
+//    URL_NOTIFICATIONS_ELEARNING, en-têtes `X-IIPEA-Client: iipea-application-a`,
+//    `X-IIPEA-Horodatage: <secondes Unix>`, `X-IIPEA-Signature: sha256=<HMAC-SHA256 hexa de
+//    "<horodatage>.<corps brut>">` avec SECRET_NOTIFICATIONS_ELEARNING. Accusé : 202 reçu,
+//    200 déjà reçu (même id). Seul type émis : `etudiant.groupe_modifie` (les autres attendent
+//    le contrat de l'e-learning). Rien n'est mis en file pour l'e-learning tant que son URL
+//    n'est pas configurée.
+//  - Les secrets ne sont jamais journalisés. En production, seules les URL https sont admises.
+//    Une redirection n'est jamais suivie (la signature ne part que vers l'URL configurée).
+//  - Accusé de réception : réponse du destinataire conservée (`accuse_statut`, `accuse`,
+//    `accuse_le`) ; une réponse 2xx sans accusé reconnaissable est notée `sans_accuse`.
+//  - Reprise : tant que le destinataire ne répond pas 2xx, nouvel essai à 1 min, 5 min, 30 min,
+//    2 h, puis toutes les 6 h, pendant 3 jours ; un refus définitif (400, 404, 422) arrête la
+//    reprise (`abandonnee`). `relancer()` remet en file une notification abandonnée.
 //  - Détecteur : relit les tables de A depuis le dernier passage (`integration_b_curseur`) et met
-//    en file `reference_modifiee` et `appartenance_modifiee` ; B relit alors la ressource.
+//    en file `reference_modifiee` et `appartenance_modifiee` (B), `etudiant.groupe_modifie`
+//    (e-learning) ; le destinataire relit alors la ressource sur l'API.
 //  Types non émis ici : `confirmation_delegue` (émetteur à fixer, Q-15) et `statut_paiement`
 //  (seulement si la Finance enseignante est dans A, M2).
 // ============================================================================
@@ -18,6 +33,9 @@ const crypto = require('node:crypto');
 const pool = require('../../config/db.config');
 const { RESSOURCES } = require('./ressources');
 
+const DESTINATION_B = 'iipea-application-b';
+const DESTINATION_ELEARNING = 'iipea-elearning';
+const CLIENT_A = 'iipea-application-a';
 const DELAIS_MINUTES = [1, 5, 30, 120, 360];
 const DUREE_MAX_MS = 3 * 24 * 3600 * 1000;
 const REFUS_DEFINITIFS = new Set([400, 404, 422]);
@@ -26,26 +44,108 @@ const RESSOURCES_SURVEILLEES = ['campus', 'annee_academique', 'semestre', 'ecole
   'filiere', 'niveau', 'classe', 'groupe', 'maquette', 'etudiant'];
 const LOT_DETECTION = 500;
 
+const hmac = (secret, horodatage, corpsBrut) =>
+  crypto.createHmac('sha256', secret).update(`${horodatage}.${corpsBrut}`).digest('hex');
+
+/** Signature du contrat A ↔ B : `t=<horodatage>,v1=<hexa>`. */
 function signer(corpsBrut, secret, horodatage = Math.floor(Date.now() / 1000)) {
-  const v1 = crypto.createHmac('sha256', secret).update(`${horodatage}.${corpsBrut}`).digest('hex');
-  return `t=${horodatage},v1=${v1}`;
+  return `t=${horodatage},v1=${hmac(secret, horodatage, corpsBrut)}`;
 }
 
+/** Signature attendue par l'e-learning : `sha256=<hexa>`, horodatage dans son propre en-tête. */
+function signerElearning(corpsBrut, secret, horodatage = Math.floor(Date.now() / 1000)) {
+  return { horodatage: String(horodatage), signature: `sha256=${hmac(secret, horodatage, corpsBrut)}` };
+}
+
+/** Lit une réponse JSON bornée (accusé) ; null si absente, trop longue ou illisible. */
+function lireJson(texte) {
+  if (!texte || texte.length > 4000) return null;
+  try {
+    const valeur = JSON.parse(texte);
+    return valeur && typeof valeur === 'object' && !Array.isArray(valeur) ? valeur : null;
+  } catch (erreur) {
+    return null;
+  }
+}
+
+/**
+ * Destinataires : variables de configuration, format de la requête et lecture de l'accusé.
+ * `optionnel` : non configuré, le destinataire n'est ni alimenté ni signalé en erreur.
+ */
+const DESTINATIONS = {
+  [DESTINATION_B]: {
+    libelle: 'B',
+    variableUrl: 'URL_NOTIFICATIONS_APPLICATION_B',
+    variableSecret: 'SECRET_NOTIFICATIONS_APPLICATION_B',
+    optionnel: false,
+    requete(ligne, secret) {
+      const corps = JSON.stringify({
+        id_evenement: ligne.id_evenement,
+        type: ligne.type,
+        emis_le: new Date(ligne.emise_le).toISOString(),
+        donnees: ligne.donnees,
+      });
+      return { corps, entetes: { 'X-IIPEA-Signature': signer(corps, secret) } };
+    },
+    accuse(ligne, code, json) {
+      const reconnu = json && json.id_evenement === ligne.id_evenement
+        && ['recue', 'deja_recue'].includes(json.statut);
+      return reconnu ? json.statut : 'sans_accuse';
+    },
+  },
+  [DESTINATION_ELEARNING]: {
+    libelle: 'e-learning',
+    variableUrl: 'URL_NOTIFICATIONS_ELEARNING',
+    variableSecret: 'SECRET_NOTIFICATIONS_ELEARNING',
+    optionnel: true,
+    requete(ligne, secret) {
+      const corps = JSON.stringify({ id: ligne.id_evenement, type: ligne.type, donnees: ligne.donnees });
+      const { horodatage, signature } = signerElearning(corps, secret);
+      return {
+        corps,
+        entetes: { 'X-IIPEA-Client': CLIENT_A, 'X-IIPEA-Horodatage': horodatage, 'X-IIPEA-Signature': signature },
+      };
+    },
+    accuse(ligne, code) {
+      if (code === 202) return 'recue';
+      if (code === 200) return 'deja_recue';
+      return 'sans_accuse';
+    },
+  },
+};
+
 /** Met une notification en file (dans la transaction de l'appelant) ; sans effet si déjà en file. */
-async function enfiler(client, type, donnees, cleDedoublonnage) {
+async function enfiler(client, type, donnees, cleDedoublonnage, destination = DESTINATION_B) {
   const { rowCount } = await client.query(
-    `INSERT INTO integration_b_notification (type, donnees, cle_dedoublonnage)
-     VALUES ($1, $2, $3) ON CONFLICT (cle_dedoublonnage) DO NOTHING`,
-    [type, donnees, cleDedoublonnage.slice(0, 300)]
+    `INSERT INTO integration_b_notification (type, donnees, cle_dedoublonnage, destination)
+     VALUES ($1, $2, $3, $4) ON CONFLICT (cle_dedoublonnage) DO NOTHING`,
+    [type, donnees, cleDedoublonnage.slice(0, 300), destination]
   );
   return rowCount === 1;
 }
 
-function configuration() {
-  const url = process.env.URL_NOTIFICATIONS_APPLICATION_B || '';
-  const secret = process.env.SECRET_NOTIFICATIONS_APPLICATION_B || '';
-  if (!url || !secret) return null;
+/** Configuration d'un destinataire : { url, secret }, null si absente, { erreur } si invalide. */
+function configuration(destination = DESTINATION_B) {
+  const d = DESTINATIONS[destination];
+  const url = process.env[d.variableUrl] || '';
+  const secret = process.env[d.variableSecret] || '';
+  if (!url && !secret && d.optionnel) return null;
+  if (!url || !secret) return { erreur: `${d.variableUrl} ou ${d.variableSecret} absente.` };
+  let adresse;
+  try {
+    adresse = new URL(url);
+  } catch (erreur) {
+    return { erreur: `${d.variableUrl} n'est pas une URL.` };
+  }
+  if (process.env.NODE_ENV === 'production' && adresse.protocol !== 'https:') {
+    return { erreur: `${d.variableUrl} doit être en https en production.` };
+  }
   return { url, secret };
+}
+
+/** Vrai si des notifications doivent être mises en file pour l'e-learning (URL déclarée). */
+function elearningActif() {
+  return Boolean(process.env[DESTINATIONS[DESTINATION_ELEARNING].variableUrl]);
 }
 
 function delaiSuivant(tentatives) {
@@ -54,57 +154,73 @@ function delaiSuivant(tentatives) {
 
 /** Envoie une notification réservée ; renvoie le résultat sans lever d'exception. */
 async function transmettre(ligne, { url, secret }, delaiMs) {
-  const corps = JSON.stringify({
-    id_evenement: ligne.id_evenement,
-    type: ligne.type,
-    emis_le: new Date(ligne.emise_le).toISOString(),
-    donnees: ligne.donnees,
-  });
+  const destination = DESTINATIONS[ligne.destination];
+  const { corps, entetes } = destination.requete(ligne, secret);
   try {
     const reponse = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-IIPEA-Signature': signer(corps, secret) },
+      headers: { 'Content-Type': 'application/json', ...entetes },
       body: corps,
+      redirect: 'manual',
       signal: AbortSignal.timeout(delaiMs),
     });
     const texte = await reponse.text().catch(() => '');
-    return { code: reponse.status, ok: reponse.ok, message: texte.slice(0, 500) };
+    const json = lireJson(texte);
+    return {
+      code: reponse.status,
+      ok: reponse.ok,
+      message: texte.slice(0, 500),
+      accuse: reponse.ok ? { statut: destination.accuse(ligne, reponse.status, json), corps: json } : null,
+    };
   } catch (erreur) {
-    return { code: null, ok: false, message: `${erreur.name}: ${erreur.message}`.slice(0, 500) };
+    return { code: null, ok: false, message: `${erreur.name}: ${erreur.message}`.slice(0, 500), accuse: null };
   }
 }
 
 /**
- * Envoie les notifications dues. Chaque ligne est d'abord réservée (prochain essai repoussé),
- * puis envoyée hors transaction : deux émetteurs concurrents n'envoient jamais la même ligne.
+ * Envoie les notifications dues aux destinataires configurés. Chaque ligne est d'abord réservée
+ * (prochain essai repoussé), puis envoyée hors transaction : deux émetteurs concurrents
+ * n'envoient jamais la même ligne. Les lignes d'un destinataire non configuré restent en file.
  */
 async function envoyerEnAttente({ limite = 100, delaiMs = 10000, journal = console } = {}) {
-  const config = configuration();
-  if (!config) {
-    return { envoyees: 0, reportees: 0, abandonnees: 0,
-      erreur: 'URL_NOTIFICATIONS_APPLICATION_B ou SECRET_NOTIFICATIONS_APPLICATION_B absente.' };
+  const configs = {};
+  const erreurs = [];
+  for (const destination of Object.keys(DESTINATIONS)) {
+    const config = configuration(destination);
+    if (config && config.erreur) erreurs.push(config.erreur);
+    else if (config) configs[destination] = config;
   }
+  const bilan = { envoyees: 0, reportees: 0, abandonnees: 0, par_destination: {} };
+  if (erreurs.length) bilan.erreur = erreurs.join(' ');
+  const actives = Object.keys(configs);
+  if (!actives.length) return bilan;
   const { rows } = await pool.query(
     `UPDATE integration_b_notification SET prochain_essai_le = now() + interval '10 minutes'
       WHERE id IN (SELECT id FROM integration_b_notification
-                    WHERE statut = 'a_envoyer' AND prochain_essai_le <= now()
+                    WHERE statut = 'a_envoyer' AND prochain_essai_le <= now() AND destination = ANY($2)
                     ORDER BY prochain_essai_le, id LIMIT $1 FOR UPDATE SKIP LOCKED)
-      RETURNING *`, [limite]
+      RETURNING *`, [limite, actives]
   );
-  const bilan = { envoyees: 0, reportees: 0, abandonnees: 0 };
   for (const ligne of rows.sort((a, b) => Number(a.id) - Number(b.id))) {
-    const r = await transmettre(ligne, config, delaiMs);
+    const { libelle } = DESTINATIONS[ligne.destination];
+    const compte = bilan.par_destination[ligne.destination]
+      || (bilan.par_destination[ligne.destination] = { envoyees: 0, reportees: 0, abandonnees: 0 });
+    const r = await transmettre(ligne, configs[ligne.destination], delaiMs);
     const tentatives = ligne.tentatives + 1;
     if (r.ok) {
       await pool.query(
         `UPDATE integration_b_notification SET statut = 'envoyee', envoyee_le = now(), tentatives = $2,
-           dernier_code_http = $3, derniere_erreur = NULL WHERE id = $1`, [ligne.id, tentatives, r.code]
+           dernier_code_http = $3, derniere_erreur = NULL, accuse_statut = $4, accuse = $5, accuse_le = now()
+         WHERE id = $1`, [ligne.id, tentatives, r.code, r.accuse.statut, r.accuse.corps]
       );
       bilan.envoyees += 1;
-      journal.log(`[integration-b] notification ${ligne.type} ${ligne.id_evenement} → B : ${r.code}`);
+      compte.envoyees += 1;
+      journal.log(`[integration] notification ${ligne.type} ${ligne.id_evenement} → ${libelle} : `
+        + `${r.code} (${r.accuse.statut})`);
       continue;
     }
-    const perimee = Date.now() - new Date(ligne.emise_le).getTime() > DUREE_MAX_MS;
+    const depart = new Date(ligne.relancee_le || ligne.emise_le).getTime();
+    const perimee = Date.now() - depart > DUREE_MAX_MS;
     const abandon = perimee || REFUS_DEFINITIFS.has(r.code);
     await pool.query(
       `UPDATE integration_b_notification SET statut = $2, tentatives = $3, dernier_code_http = $4,
@@ -112,10 +228,30 @@ async function envoyerEnAttente({ limite = 100, delaiMs = 10000, journal = conso
       [ligne.id, abandon ? 'abandonnee' : 'a_envoyer', tentatives, r.code, r.message, delaiSuivant(tentatives)]
     );
     bilan[abandon ? 'abandonnees' : 'reportees'] += 1;
-    journal.warn(`[integration-b] notification ${ligne.type} ${ligne.id_evenement} → B : `
+    compte[abandon ? 'abandonnees' : 'reportees'] += 1;
+    journal.warn(`[integration] notification ${ligne.type} ${ligne.id_evenement} → ${libelle} : `
       + `${r.code ?? 'injoignable'}${abandon ? ' (abandonnée)' : ' (nouvel essai prévu)'}`);
   }
   return bilan;
+}
+
+/**
+ * Reprise manuelle : remet en file des notifications ABANDONNÉES (refus corrigé chez le
+ * destinataire, panne de plus de 3 jours…). Cible explicite obligatoire : un `idEvenement`, ou
+ * `toutes: true` (éventuellement limité à une `destination`). Retourne le nombre remis en file.
+ */
+async function relancer({ idEvenement = null, destination = null, toutes = false } = {}) {
+  if (!idEvenement && !toutes) throw new Error('relancer : préciser idEvenement ou toutes.');
+  if (destination && !DESTINATIONS[destination]) throw new Error(`relancer : destinataire inconnu « ${destination} ».`);
+  const { rowCount } = await pool.query(
+    `UPDATE integration_b_notification
+        SET statut = 'a_envoyer', tentatives = 0, prochain_essai_le = now(), relancee_le = now()
+      WHERE statut = 'abandonnee'
+        AND ($1::uuid IS NULL OR id_evenement = $1::uuid)
+        AND ($2::text IS NULL OR destination = $2::text)`,
+    [idEvenement, destination]
+  );
+  return rowCount;
 }
 
 // --------------------------------------------------------------------------------------------
@@ -187,11 +323,14 @@ async function detecterSuppressions(client, depuis) {
   return rows.length;
 }
 
-/** Changements de groupe (R-05) : ancien et nouveau groupe, date d'effet. */
+/**
+ * Changements de groupe (R-05) : ancien et nouveau groupe, date d'effet (B) ; groupe actuel
+ * (e-learning, si son URL est configurée). Un seul curseur : les deux avancent ensemble.
+ */
 async function detecterAppartenances(client, depuis) {
   const nom = 'appartenance';
   const curseur = await curseurInitial(client, nom, depuis);
-  if (curseur.initial) return 0;
+  if (curseur.initial) return { b: 0, elearning: 0 };
   const { rows } = await client.query(
     `SELECT ag.id, ag.modifie_le::text AS t, ag.etudiant_id, to_char(ag.date_debut, 'YYYY-MM-DD') AS debut,
             to_char(ag.date_fin + 1, 'YYYY-MM-DD') AS lendemain_fin, ag.date_debut, ag.date_fin,
@@ -209,6 +348,8 @@ async function detecterAppartenances(client, depuis) {
     [curseur.horodatage, curseur.dernier_id]
   );
   let n = 0;
+  let e = 0;
+  const avecElearning = elearningActif();
   for (const r of rows) {
     let donnees = null;
     if (r.date_fin === null) {
@@ -220,13 +361,19 @@ async function detecterAppartenances(client, depuis) {
       n += Number(await enfiler(client, 'appartenance_modifiee',
         { etudiant_id: r.etudiant_uuid, matricule_iipea: r.matricule_iipea, ...donnees },
         `appartenance_modifiee:${r.id}:${r.t}`));
+      if (avecElearning) {
+        // Format de l'étape 4 : { etudiant_id, groupe_id } (groupe actuel, null s'il n'en a plus).
+        e += Number(await enfiler(client, 'etudiant.groupe_modifie',
+          { etudiant_id: r.etudiant_uuid, groupe_id: donnees.nouveau_groupe_id },
+          `elearning:etudiant.groupe_modifie:${r.id}:${r.t}`, DESTINATION_ELEARNING));
+      }
     }
   }
   if (rows.length) {
     const dernier = rows[rows.length - 1];
     await ecrireCurseur(client, nom, dernier.t, String(dernier.id));
   }
-  return n;
+  return { b: n, elearning: e };
 }
 
 /** Un passage du détecteur, en une transaction (curseurs et file avancent ensemble). */
@@ -239,7 +386,9 @@ async function detecter({ depuis = null } = {}) {
       bilan[ressource] = await detecterReferences(client, ressource, depuis);
     }
     bilan.suppression = await detecterSuppressions(client, depuis);
-    bilan.appartenance = await detecterAppartenances(client, depuis);
+    const appartenances = await detecterAppartenances(client, depuis);
+    bilan.appartenance = appartenances.b;
+    bilan.elearning_groupe = appartenances.elearning;
     await client.query('COMMIT');
     return bilan;
   } catch (erreur) {
@@ -250,4 +399,7 @@ async function detecter({ depuis = null } = {}) {
   }
 }
 
-module.exports = { signer, enfiler, envoyerEnAttente, detecter, delaiSuivant, RESSOURCES_SURVEILLEES };
+module.exports = {
+  signer, signerElearning, enfiler, envoyerEnAttente, relancer, detecter, delaiSuivant, configuration,
+  RESSOURCES_SURVEILLEES, DESTINATIONS, DESTINATION_B, DESTINATION_ELEARNING, CLIENT_A,
+};
