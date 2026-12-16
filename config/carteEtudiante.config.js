@@ -131,10 +131,28 @@ const FORMAT = Object.freeze({
 // ─────────────────────────────────────────────────────────────────────────────
 // 4. Règle de validité
 // ─────────────────────────────────────────────────────────────────────────────
-// La carte expire à la fin de l'année académique qu'elle porte : pour
+// Par défaut, la carte expire à la fin de l'année académique qu'elle porte : pour
 // « 2026-2027 », le 30/06/2027. La seconde borne de `anneeacademique.annee` donne
 // le millésime ; le jour et le mois sont fixés ici.
-const VALIDITE = Object.freeze({ jour: 30, mois: 6 });
+//
+// Exceptions décidées par la direction (16/12/2026) : les cartes d'entrée de
+// cycle couvrent tout le cycle. La durée compte l'année de la carte : 3 ans pour
+// une carte « 2026-2027 » mène au 30/06/2029, 2 ans au 30/06/2028.
+// Clés = `niveau.libelle` tel que stocké en base, comparé après normalisation
+// (casse, accents, espaces, « PROFESSIONNEL(LE) » -> « PRO » — voir
+// `normaliserNiveau`, services/carteEtudiante.service.js). Correspondance EXACTE
+// après normalisation : « LICENCE 2 PRO », « MASTER 1 PRO » ou « BTS 2 » ne
+// sont jamais concernés. Tout niveau absent de cette liste garde 1 an.
+const VALIDITE = Object.freeze({
+  jour: 30,
+  mois: 6,
+  duree_annees_par_defaut: 1,
+  duree_annees_par_niveau: Object.freeze({
+    'LICENCE 1': 3,
+    'LICENCE 1 PRO': 3,
+    'BTS 1': 2,
+  }),
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 5. Vérification publique

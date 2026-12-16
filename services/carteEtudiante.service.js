@@ -116,14 +116,51 @@ function identiteEcole(codeEcole) {
   };
 }
 
-// « 2026-2027 » -> « 30/06/2027 ». Le millésime de fin vient du libellé de
-// l'année ; le jour et le mois sont dans la configuration.
-function dateValidite(anneeLibelle) {
+// Forme canonique d'un libellé de niveau, pour le comparer aux clés de
+// `VALIDITE.duree_annees_par_niveau` quelle que soit la saisie en base :
+// « licence 1 pro », « LICENCE1 PRO », « Licence 1 - Professionnelle »,
+// « LICENCE  1 (PRO) » donnent tous « LICENCE 1 PRO ».
+function normaliserNiveau(libelle) {
+  return String(libelle || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/([A-Z])(\d)/g, '$1 $2')
+    .replace(/(\d)([A-Z])/g, '$1 $2')
+    .replace(/[^A-Z0-9]+/g, ' ')
+    .trim()
+    .split(' ')
+    .map((mot) => (/^PROF(ESSIONN?EL(LE)?S?)?$/.test(mot) ? 'PRO' : mot))
+    .join(' ');
+}
+
+const DUREE_PAR_NIVEAU_NORMALISE = new Map(
+  Object.entries(VALIDITE.duree_annees_par_niveau).map(([niveau, duree]) => [
+    normaliserNiveau(niveau),
+    duree,
+  ])
+);
+
+// Nombre d'années couvertes par la carte, année de la carte comprise.
+function dureeValidite(niveauLibelle) {
+  return (
+    DUREE_PAR_NIVEAU_NORMALISE.get(normaliserNiveau(niveauLibelle)) ??
+    VALIDITE.duree_annees_par_defaut
+  );
+}
+
+// « 2026-2027 » -> « 30/06/2027 » (1 an), « 30/06/2028 » (BTS 1, 2 ans) ou
+// « 30/06/2029 » (LICENCE 1 / LICENCE 1 PRO, 3 ans). Le millésime de fin vient du
+// libellé de l'année, prolongé selon le niveau ; le jour et le mois sont dans la
+// configuration. C'est l'unique calcul : recto, verso, espace étudiant et
+// vérification publique lisent tous `valable_jusquau`.
+function dateValidite(anneeLibelle, niveauLibelle = null) {
   const correspondance = String(anneeLibelle || '').match(/(\d{4})\s*[-–/]\s*(\d{4})/);
   if (!correspondance) return null;
   const jour = String(VALIDITE.jour).padStart(2, '0');
   const mois = String(VALIDITE.mois).padStart(2, '0');
-  return `${jour}/${mois}/${correspondance[2]}`;
+  const anneeFin = Number(correspondance[2]) + dureeValidite(niveauLibelle) - 1;
+  return `${jour}/${mois}/${anneeFin}`;
 }
 
 function formaterDate(valeur) {
@@ -184,7 +221,7 @@ function construireCarte(ligne) {
     filiere_sigle: (ligne.filiere_sigle || '').trim() || null,
     niveau: (ligne.niveau_libelle || '').trim() || null,
     annee_academique: (ligne.annee_libelle || '').trim() || null,
-    valable_jusquau: dateValidite(ligne.annee_libelle),
+    valable_jusquau: dateValidite(ligne.annee_libelle, ligne.niveau_libelle),
 
     photo_url: cheminPhoto(ligne.photo_url),
 
@@ -345,6 +382,8 @@ module.exports = {
   urlVerification,
   identiteEcole,
   dateValidite,
+  dureeValidite,
+  normaliserNiveau,
   formaterDate,
   construireCarte,
   listerPopulation,
