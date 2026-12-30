@@ -36,6 +36,13 @@ exports.evaluerEligibiliteReinscription = (situationAcademique, situationFinanci
   return { financierConforme, academiqueValide };
 };
 
+// Accès Licence → Master : décision ADMIS ou DÉROGÉ sur l'année de Licence en cours.
+// Décision de l'établissement (2026-12-30) : un étudiant DÉROGÉ est autorisé à se réinscrire
+// en classe supérieure, Master compris — l'ancienne règle « ADMIS strict » le bloquait à tort.
+// Règle unique, appliquée à la proposition (agent et portail Web) ET à la soumission.
+exports.accesMasterAutorise = (situationAcademique) =>
+  !!situationAcademique && ['ADMIS', 'DÉROGÉ'].includes(situationAcademique.decision);
+
 // Détecte un changement de cycle (⇒ statut scolaire forcé "Non affecté", et donc tarif calculé
 // sur ce statut) — moteur unique réutilisé identiquement par la soumission
 // (traiterDemandeReinscription) ET par l'affichage de la situation (getSituationReinscriptionPublic),
@@ -321,13 +328,13 @@ exports.getDossierReinscription = async (req, res) => {
       }
     }
 
-    // ✅ Accès Master strict : un passage Licence → Master n'est proposé que si l'année de
-    // Licence en cours a été validée en ADMIS (pas DÉROGÉ) — crédits du cycle Licence
-    // intégralement validés. Sinon, aucune progression automatique n'est proposée (seuls le
-    // redoublement et une éventuelle réorientation manuelle restent possibles côté front).
+    // ✅ Accès Master : un passage Licence → Master n'est proposé que si l'année de Licence en
+    // cours est validée (ADMIS ou DÉROGÉ — exports.accesMasterAutorise). Sinon, aucune
+    // progression automatique n'est proposée (seuls le redoublement et une éventuelle
+    // réorientation manuelle restent possibles côté front).
     const cibleEstMaster = /^MASTER/i.test(niveauPropose?.libelle || '');
     const actuelEstLicence = /^LICENCE/i.test(etudiant.niveau_libelle || '');
-    if (niveauPropose && cibleEstMaster && actuelEstLicence && situationAcademique?.decision !== 'ADMIS') {
+    if (niveauPropose && cibleEstMaster && actuelEstLicence && !exports.accesMasterAutorise(situationAcademique)) {
       niveauPropose = null;
     }
 
@@ -579,16 +586,16 @@ exports.traiterDemandeReinscription = async (client, {
   const niveauRetenuLibelle = niveauRetenuInfo.rows[0]?.libelle || '';
   const typeFiliereRetenueLibelle = niveauRetenuInfo.rows[0]?.type_filiere_libelle || '';
 
-  // ✅ Accès Master strict — filet de sécurité serveur (le front ne doit normalement déjà plus
-  // proposer cette option) : un passage Licence → Master exige une décision ADMIS stricte sur
-  // l'année de Licence en cours (crédits du cycle intégralement validés, pas de DÉROGÉ).
+  // ✅ Accès Master — filet de sécurité serveur (le front ne doit normalement déjà plus proposer
+  // cette option) : un passage Licence → Master exige l'année de Licence en cours validée,
+  // décision ADMIS ou DÉROGÉ (exports.accesMasterAutorise).
   if (/^MASTER/i.test(niveauRetenuLibelle) && /^LICENCE/i.test(niveauActuelLibelle)
-      && situationAcademique?.decision !== 'ADMIS') {
+      && !exports.accesMasterAutorise(situationAcademique)) {
     return {
       erreur: {
         status: 409,
         code: 'ACCES_MASTER_REFUSE',
-        message: `Accès Master refusé : tous les crédits du cycle Licence doivent être validés (décision ADMIS requise, décision actuelle : ${situationAcademique?.decision || 'non évaluée'}).`
+        message: `Accès Master refusé : l'année de Licence doit être validée (décision ADMIS ou DÉROGÉ requise, décision actuelle : ${situationAcademique?.decision || 'non évaluée'}).`
       }
     };
   }

@@ -6,6 +6,7 @@ const {
   trouverOrientationsFiliere,
   traiterDemandeReinscription,
   evaluerEligibiliteReinscription,
+  accesMasterAutorise,
   determinerChangementDeCycle,
   afficherFicheReinscription,
   IDENTITE_FIELDS,
@@ -131,8 +132,8 @@ exports.getSituationReinscriptionPublic = async (req, res) => {
     }
 
     // "Progression" : niveau successeur configuré, ET académiquement autorisé (ADMIS/DÉROGÉ),
-    // ET financièrement conforme. Le garde-fou Accès Master strict (ADMIS uniquement, DÉROGÉ
-    // insuffisant) reste appliqué en plus du garde académique général.
+    // ET financièrement conforme. L'accès Licence → Master suit la même règle (ADMIS ou
+    // DÉROGÉ — accesMasterAutorise, décision du 2026-12-30).
     let niveauProposeRow = null;
     if (etudiant.niveau_suivant_id) {
       const r = await db.query(`SELECT n.id, n.libelle, n.filiere_id FROM niveau n WHERE n.id = $1`, [etudiant.niveau_suivant_id]);
@@ -140,7 +141,7 @@ exports.getSituationReinscriptionPublic = async (req, res) => {
     }
     const cibleEstMaster = /^MASTER/i.test(niveauProposeRow?.libelle || '');
     const actuelEstLicence = /^LICENCE/i.test(etudiant.niveau_libelle || '');
-    if (niveauProposeRow && cibleEstMaster && actuelEstLicence && situationAcademique?.decision !== 'ADMIS') {
+    if (niveauProposeRow && cibleEstMaster && actuelEstLicence && !accesMasterAutorise(situationAcademique)) {
       niveauProposeRow = null;
     }
     if (!financierConforme || !academiqueValide) {
