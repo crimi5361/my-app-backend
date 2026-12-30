@@ -148,6 +148,9 @@ const apiRoutes = [
   { path: '/api/CertificaFrentation',       route: require('./routes/CertificatFrequentation.routes') },
   { path: '/api/Certificat_Scolarite',      route: require('./routes/Certificat_scolarite.routes') },
   { path: '/api/certificats-frequentation', route: require('./routes/Certificat_frequentation.routes') },
+  { path: '/api/attestations',              route: require('./routes/attestation.routes') },
+  { path: '/api/diplomes',                  route: require('./routes/diplome.routes') },
+  { path: '/api/verification-documents',    route: require('./routes/verificationDocument.routes') },
 
   // Évaluations & notes
   { path: '/api/notes',       route: require('./routes/notes.routes') },

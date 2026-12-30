@@ -58,7 +58,8 @@ const ADRESSES_CGNAT = [
 ];
 
 // Noms de paramètres dont la VALEUR ne doit jamais atteindre un journal.
-const PARAMS_SENSIBLES = ['id', 'code_unique', 'matricule', 'token', 'etudiant_id'];
+// `t` : jeton de vérification d'un document délivré (/api/verification-documents?t=).
+const PARAMS_SENSIBLES = ['id', 'code_unique', 'matricule', 'token', 'etudiant_id', 't'];
 
 function entier(nom, defaut, min, max) {
   const brut = process.env[nom];

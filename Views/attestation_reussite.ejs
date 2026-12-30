@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title><%= titre %> — <%= contexte.niveau %> <%= contexte.filiere_sigle || '' %></title>
+<style>
+    /* ───────────────────────────────────────────────────────────────────────
+       ATTESTATION DE RÉUSSITE — reproduction du modèle officiel fourni par
+       l'établissement (« REUSSITE ISSOUFv3 »).
+
+       Mise en page A4 portrait, une attestation par page à l'impression.
+       Aucune dépendance externe : ni police distante, ni feuille de style CDN —
+       le document est ouvert dans un onglet par écriture directe, il doit donc
+       se suffire à lui-même.
+
+       La hauteur de page est FIGÉE à un A4 exact à l'impression : mesuré le
+       2026-11-05, un contenu laissé libre atteignait 299,1 mm et scindait
+       l'attestation sur deux pages. Le corps est en `flex: 1` pour que les
+       variations de longueur (noms, filières) soient absorbées par l'espace
+       central plutôt que de pousser le pied de page.
+       ─────────────────────────────────────────────────────────────────────── */
+    @page { size: A4 portrait; margin: 0; }
+    * { box-sizing: border-box; }
+
+    :root {
+        --bleu: #1b5593;        /* bleu du logo IIPEA */
+        --or: #c99a3f;          /* or du logo */
+        --rouge: #b32017;
+        --encre: #000;
+    }
+
+    body {
+        margin: 0;
+        font-family: Cambria, "Times New Roman", Times, serif;
+        color: var(--encre);
+        background: #e9e9e9;
+    }
+
+    /* Barre d'outils — écran uniquement, jamais imprimée. */
+    .barre {
+        position: sticky; top: 0; z-index: 10;
+        background: #1f2d3d; color: #fff;
+        padding: 10px 18px;
+        font-family: Arial, Helvetica, sans-serif; font-size: 14px;
+        display: flex; align-items: center; gap: 18px; flex-wrap: wrap;
+    }
+    .barre button {
+        font: inherit; padding: 7px 16px; border: 0; border-radius: 4px;
+        background: #2e7d32; color: #fff; cursor: pointer;
+    }
+    .barre .compte { font-weight: bold; }
+    .barre .manques {
+        background: #7f1d1d; border-radius: 4px; padding: 6px 12px; font-size: 12.5px;
+    }
+
+    .page {
+        width: 210mm; height: 297mm;
+        /* Le bandeau inférieur est en position absolue : la réserve de 6 mm en bas
+           garantit que la dernière ligne des coordonnées ne passe jamais dessous
+           (constaté au premier rendu). */
+        margin: 14px auto; padding: 14mm 18mm 6mm;
+        background: #fff; box-shadow: 0 1px 6px rgba(0, 0, 0, .25);
+        position: relative; display: flex; flex-direction: column;
+        overflow: hidden;
+    }
+
+    /* ── En-tête : tutelle à gauche, République à droite, logo centré ─────── */
+    .tutelles {
+        display: flex; justify-content: space-between; align-items: flex-start;
+        gap: 10mm; font-size: 9pt; font-weight: bold; line-height: 1.35;
+    }
+    .tutelles > div { width: 48%; text-align: center; }
+    .tutelles .sous { font-size: 8pt; }
+
+    .logo { text-align: center; margin-top: 3mm; }
+    .logo img { height: 24mm; }
+
+    /* ── Titre encadré ───────────────────────────────────────────────────── */
+    .titre-cadre {
+        margin: 9mm auto 0;
+        border: 1.1pt solid var(--encre);
+        padding: 3.4mm 10mm;
+        width: fit-content;
+        max-width: 150mm;
+    }
+    .titre-cadre h1 {
+        margin: 0;
+        font-size: 23pt; font-weight: bold;
+        letter-spacing: .5pt; text-align: center; white-space: nowrap;
+    }
+
+    /* ── Intitulé du diplôme, centré sous le titre ───────────────────────── */
+    .diplome-titre {
+        margin: 8mm auto 0;
+        max-width: 158mm;
+        text-align: center;
+        font-size: 14.5pt; font-weight: bold; line-height: 1.35;
+        text-transform: uppercase;
+    }
+
+    /* ── Corps ───────────────────────────────────────────────────────────── */
+    /* Corps et signature à leur hauteur naturelle, en haut de page ; c'est le
+       bloc de bas de page qui est poussé en bas (`margin-top: auto`). Le vide
+       se forme donc SOUS la signature, comme sur le modèle, et non entre le
+       texte et la signature. */
+    .corps {
+        margin-top: 8mm;
+        font-size: 12.5pt;
+        line-height: 1.8;
+        text-align: left;
+    }
+    .corps p { margin: 0 0 1.5mm; }
+    .corps .nom { font-weight: bold; text-transform: uppercase; }
+    .corps .diplome-ligne { font-weight: bold; }
+    .manquant { color: var(--rouge); font-style: italic; font-weight: normal; }
+
+    .reserve {
+        border: .8pt solid #8a6d00; background: #fff8e1; color: #6b5500;
+        padding: 2mm 3mm; font-size: 9.5pt; margin: 4mm 0;
+        font-family: Arial, Helvetica, sans-serif; line-height: 1.35;
+    }
+
+    /* ── Bloc de signature, aligné à droite comme sur le modèle ──────────── */
+    .signature {
+        text-align: right;
+        margin-top: 10mm;
+        font-size: 12.5pt; font-weight: bold; line-height: 1.8;
+    }
+    .signature .fonction { margin-top: 6mm; }
+    .signature .nom-signataire { margin-top: 14mm; }
+
+    /* ── Bas de page : QR, mention, coordonnées ──────────────────────────── */
+    .bas { margin-top: auto; }
+
+    .zone-qr {
+        display: flex; align-items: flex-end; gap: 6mm;
+        min-height: 24mm;
+    }
+    .zone-qr .emplacement { width: 24mm; flex: 0 0 24mm; }
+    .zone-qr .emplacement img { width: 24mm; height: 24mm; display: block; }
+    .zone-qr .mention {
+        flex: 1;
+        font-size: 7.5pt; font-style: italic; line-height: 1.3;
+        text-align: center; padding-bottom: 1mm;
+    }
+    /* QR de vérification (document délivré uniquement : jamais sur un aperçu ni
+       une copie de consultation) : il encode l'URL de la page publique
+       /verification-document avec le jeton propre au document. L'étiquette
+       indique où vérifier ; le jeton, secret, n'est imprimé qu'en QR.
+       Référence du document : absente du modèle PDF, elle est la référence du
+       registre, citable au téléphone. Discrète, sous le QR. */
+    .etiquette-verif {
+        font-family: Arial, Helvetica, sans-serif;
+        font-size: 5.5pt; color: #444;
+        margin-top: .6mm; line-height: 1.2; overflow-wrap: anywhere;
+    }
+    .annule-remplace {
+        font-family: Arial, Helvetica, sans-serif;
+        font-size: 7.5pt; font-weight: bold; color: #222;
+        margin-top: 1mm; line-height: 1.2;
+    }
+    .reference {
+        font-family: "Courier New", monospace;
+        font-size: 6.5pt; color: #666;
+        margin-top: 1mm; word-break: break-all; line-height: 1.2;
+    }
+
+    .filet-haut { border-top: 1.2pt solid var(--bleu); margin-top: 2mm; }
+    .coordonnees {
+        text-align: center;
+        font-size: 7.5pt; line-height: 1.45; color: var(--bleu);
+        padding: 2mm 0 2.5mm;
+    }
+    .coordonnees a { color: var(--bleu); text-decoration: underline; }
+
+    /* Bandeau inférieur : accent rouge à gauche, bleu institutionnel ensuite. */
+    .bandeau-bas {
+        position: absolute; left: 0; right: 0; bottom: 0;
+        height: 3.2mm; display: flex;
+    }
+    .bandeau-bas .rouge { width: 26%; background: var(--rouge); }
+    .bandeau-bas .bleu { flex: 1; background: var(--bleu); }
+
+    /* ── Filigrane conditionnel ──────────────────────────────────────────── */
+    /* N'apparaît QUE si une information institutionnelle manque encore (nom du
+       signataire, intitulé de diplôme non documenté…). Une fois le serveur
+       configuré, le document s'imprime sans aucune surcharge. La liste détaillée
+       de ce qui manque est affichée dans la barre d'outils, à l'écran. */
+    .filigrane {
+        position: absolute; top: 46%; left: 50%;
+        transform: translate(-50%, -50%) rotate(-28deg);
+        font-family: Arial, Helvetica, sans-serif;
+        font-size: 44pt; font-weight: bold;
+        color: rgba(179, 32, 23, .13);
+        letter-spacing: 4px; white-space: nowrap;
+        pointer-events: none; text-align: center;
+    }
+
+    @media print {
+        body { background: #fff; }
+        .barre { display: none; }
+        .page {
+            width: auto; height: 297mm; margin: 0;
+            box-shadow: none;
+            page-break-after: always; page-break-inside: avoid;
+        }
+        .page:last-child { page-break-after: auto; }
+    }
+</style>
+</head>
+<body>
+
+<%
+   // `manques` liste ce qui empêche encore de délivrer le document tel quel
+   // (signataire non configuré, intitulé de diplôme non documenté…). Non vide,
+   // il déclenche le filigrane sur chaque page et le détail dans la barre.
+   const incomplet = Array.isArray(manques) && manques.length > 0;
+%>
+
+<div class="barre">
+    <span class="compte"><%= attestations.length %> attestation<%= attestations.length > 1 ? 's' : '' %> de réussite</span>
+    <span><%= contexte.niveau %> — <%= contexte.filiere %> — <%= contexte.annee_academique %></span>
+    <button onclick="window.print()">Imprimer / Enregistrer en PDF</button>
+    <% if (incomplet) { %>
+        <span class="manques">
+            À renseigner avant délivrance : <%= manques.join(' · ') %>
+        </span>
+    <% } %>
+</div>
+
+<% attestations.forEach(function (a) { %>
+<%# Réimpression (phase 2) : un document déjà délivré est rendu avec les valeurs figées à son émission (date, signataire, représentant, session, établissement), jamais avec celles du jour. Sans a.rendu, rien ne change. %><% var rendu = a.rendu || {}; var date_delivrance = rendu.date_delivrance || locals.date_delivrance; var signataire = rendu.signataire !== undefined ? rendu.signataire : locals.signataire; var representant = rendu.representant !== undefined ? rendu.representant : locals.representant; var session_jury = rendu.session_jury !== undefined ? rendu.session_jury : locals.session_jury; var institution = rendu.institution || locals.institution; %>
+<div class="page">
+    <% if (incomplet) { %><div class="filigrane">DOCUMENT NON VALIDÉ<% if (locals.mention_filigrane) { %><br>— <%= locals.mention_filigrane %><% } %></div><% } %>
+
+    <div class="tutelles">
+        <div>
+            <%= institution.tutelle_1 %><br>
+            <span class="sous"><%= institution.tutelle_2 %></span>
+        </div>
+        <div>
+            <%= institution.republique %><br>
+            <span class="sous"><%= institution.devise %></span>
+        </div>
+    </div>
+
+    <div class="logo">
+        <img src="/public/IIPEA-Photoroom.png" alt="<%= institution.sigle %>">
+    </div>
+
+    <div class="titre-cadre"><h1>ATTESTATION DE RÉUSSITE</h1></div>
+
+    <div class="diplome-titre">
+        <% if (a.cursus.diplome) { %>
+            Au <%= a.cursus.diplome %>
+        <% } else { %>
+            <span class="manquant">Intitulé du diplôme à définir pour le niveau <%= a.cursus.niveau %></span>
+        <% } %>
+    </div>
+
+    <div class="corps">
+        <p>
+            Le Directeur Général de l'<%= institution.nom %>
+            (<%= institution.sigle %>), atteste que
+            <% if (a.titulaire.civilite) { %><%= a.titulaire.civilite %><% } %>
+            <span class="nom"><%= a.titulaire.nom %> <%= a.titulaire.prenoms %></span>,
+            <% if (a.titulaire.date_naissance) { %>
+                Né(e) le <%= a.titulaire.date_naissance %><% if (a.titulaire.lieu_naissance) { %> À <%= a.titulaire.lieu_naissance.toUpperCase() %><% } %>,
+            <% } %>
+        </p>
+        <p>
+            <%# Identifiant officiel de l'étudiant : IP Ministère, à défaut code
+                unique (règle centralisée dans attestationData.service.js,
+                `obtenirIdentifiantAttestation`). JAMAIS le matricule IIPEA, qui
+                est un numéro interne : un dossier sans identifiant officiel fait
+                refuser la génération plutôt que d'imprimer un numéro de repli.
+                La formulation « Inscrit sous le matricule » est celle du modèle
+                officiel et reste inchangée — seule la valeur change. %>
+            Inscrit sous le matricule
+            <% if (a.titulaire.identifiant) { %><strong><%= a.titulaire.identifiant %></strong><%
+               } else { %><span class="manquant">[identifiant officiel absent du dossier]</span><% } %>,
+            a obtenu le :
+        </p>
+        <p class="diplome-ligne">
+            <% if (a.cursus.diplome) { %><%= a.cursus.diplome %>,<% }
+               else { %><span class="manquant">Intitulé du diplôme non défini pour ce niveau,</span><% } %>
+        </p>
+        <p>
+            Au titre de l'année académique <%= a.cursus.annee_academique %>.
+        </p>
+
+        <% if (a.resultat.sous_reserve) { %>
+        <div class="reserve">
+            Décision <strong>DÉROGÉ</strong> : l'admission au titre de ce parcours reste
+            soumise à la confirmation de l'administration.
+        </div>
+        <% } %>
+    </div>
+
+    <div class="signature">
+        <div>Fait à <%= institution.lieu_delivrance %>, le <%= date_delivrance %></div>
+        <div class="fonction">Le Directeur Général</div>
+        <div class="nom-signataire">
+            <% if (signataire) { %><%= signataire %>
+            <% } else { %><span class="manquant">Nom du signataire à renseigner</span><% } %>
+        </div>
+    </div>
+
+    <div class="bas">
+        <div class="zone-qr">
+            <div class="emplacement">
+                <% if (locals.afficher_qr && a.qr_data_url) { %>
+                    <img src="<%= a.qr_data_url %>" alt="Vérification">
+                    <% if (locals.etiquette_verification) { var etiquette = String(locals.etiquette_verification), coupure = etiquette.indexOf('/') + 1; %><div class="etiquette-verif">Vérification :<br><%= etiquette.slice(0, coupure) %><wbr><%= etiquette.slice(coupure) %></div><% } %>
+                <% } %>
+                <div class="reference"><%= a.reference %></div><% if (a.annule_et_remplace) { %><div class="annule-remplace">Annule et remplace l'attestation n° <%= a.annule_et_remplace %></div><% } %>
+            </div>
+            <div class="mention"><%= institution.mention_unique %></div>
+            <div class="emplacement"></div>
+        </div>
+
+        <div class="filet-haut"></div>
+        <div class="coordonnees">
+            <%= institution.adresse_complete %><br>
+            Contacts : <%= institution.contacts_complets %><br>
+            Site web : <%= institution.site %> / <%= institution.email %> / Facebook : <%= institution.facebook %>
+        </div>
+    </div>
+
+    <div class="bandeau-bas"><div class="rouge"></div><div class="bleu"></div></div>
+</div>
+<% }); %>
+
+</body>
+</html>

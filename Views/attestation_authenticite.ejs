@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title><%= titre %> — <%= contexte.niveau %> <%= contexte.filiere_sigle || '' %></title>
+<style>
+    /* ───────────────────────────────────────────────────────────────────────
+       ATTESTATION D'AUTHENTICITÉ — reproduction du modèle officiel fourni par
+       l'établissement (« memo »).
+
+       Volontairement séparée de l'attestation de réussite : les deux documents
+       n'ont ni le même en-tête, ni le même pied de page, ni la même charte. Les
+       garder dans deux gabarits distincts permet de corriger l'un sans toucher
+       à l'autre.
+
+       Mêmes règles d'impression que l'autre gabarit : A4 figé, un document par
+       page, aucune ressource externe.
+       ─────────────────────────────────────────────────────────────────────── */
+    @page { size: A4 portrait; margin: 0; }
+    * { box-sizing: border-box; }
+
+    :root {
+        --bleu: #1b3a63;        /* bleu profond du bandeau du modèle */
+        --bleu-logo: #1b5593;
+        --or: #c99a3f;
+        --rouge: #b32017;
+        --gris: #9aa0a6;
+    }
+
+    body {
+        margin: 0;
+        font-family: Cambria, "Times New Roman", Times, serif;
+        color: #000;
+        background: #e9e9e9;
+    }
+
+    .barre {
+        position: sticky; top: 0; z-index: 10;
+        background: #1f2d3d; color: #fff;
+        padding: 10px 18px;
+        font-family: Arial, Helvetica, sans-serif; font-size: 14px;
+        display: flex; align-items: center; gap: 18px; flex-wrap: wrap;
+    }
+    .barre button {
+        font: inherit; padding: 7px 16px; border: 0; border-radius: 4px;
+        background: #2e7d32; color: #fff; cursor: pointer;
+    }
+    .barre .compte { font-weight: bold; }
+    .barre .manques {
+        background: #7f1d1d; border-radius: 4px; padding: 6px 12px; font-size: 12.5px;
+    }
+
+    .page {
+        width: 210mm; height: 297mm;
+        /* Réserve de 30 mm en bas : le bandeau incurvé du pied de page mesure
+           26 mm et il est en position absolue. Sans cette réserve, le nom du
+           signataire passait dessous (constaté au premier rendu). */
+        margin: 14px auto; padding: 12mm 20mm 30mm;
+        background: #fff; box-shadow: 0 1px 6px rgba(0, 0, 0, .25);
+        position: relative; display: flex; flex-direction: column;
+        overflow: hidden;
+    }
+
+    /* ── En-tête : logo à gauche, filet horizontal à droite ──────────────── */
+    .entete {
+        display: flex; align-items: center; gap: 6mm;
+        padding-bottom: 3mm;
+    }
+    /* Petit bloc gris à gauche du logo, présent sur le modèle. */
+    .entete .bloc-gris {
+        width: 4mm; height: 16mm; background: var(--gris);
+        flex: 0 0 4mm; margin-left: -8mm;
+    }
+    .entete img { height: 20mm; }
+    .entete .filet { flex: 1; border-top: 1pt solid var(--bleu); margin-top: 4mm; }
+
+    /* ── Date de délivrance, en haut à droite ────────────────────────────── */
+    .date-lieu {
+        text-align: right;
+        font-size: 12.5pt;
+        margin-top: 14mm;
+    }
+
+    /* ── Titre encadré, angles arrondis, filet fin couleur or ────────────── */
+    .titre-cadre {
+        margin: 12mm auto 0;
+        border: 1pt solid var(--or);
+        border-radius: 3mm;
+        padding: 3mm 9mm;
+        width: fit-content;
+        max-width: 150mm;
+    }
+    .titre-cadre h1 {
+        margin: 0;
+        font-size: 14pt; font-weight: bold;
+        letter-spacing: .6pt; text-align: center; white-space: nowrap;
+    }
+
+    /* ── Corps ───────────────────────────────────────────────────────────── */
+    .corps {
+        flex: 1;
+        margin-top: 16mm;
+        font-size: 12pt;
+        line-height: 1.75;
+        text-align: left;
+    }
+    .corps p { margin: 0 0 4mm; }
+    .corps .nom { font-weight: bold; text-transform: uppercase; }
+    .corps strong { font-weight: bold; }
+    .manquant { color: var(--rouge); font-style: italic; font-weight: normal; }
+
+    .reserve {
+        border: .8pt solid #8a6d00; background: #fff8e1; color: #6b5500;
+        padding: 2mm 3mm; font-size: 9.5pt; margin: 4mm 0;
+        font-family: Arial, Helvetica, sans-serif; line-height: 1.35;
+    }
+
+    /* ── Signature ───────────────────────────────────────────────────────── */
+    .signature {
+        text-align: right;
+        font-size: 12.5pt; font-weight: bold; line-height: 1.8;
+        margin-bottom: 8mm;
+    }
+    .signature .nom-signataire { margin-top: 16mm; }
+
+    /* Bas de document, à gauche, au-dessus du bandeau : QR de vérification
+       (document délivré uniquement — jamais sur un aperçu ni une copie de
+       consultation ; absent du modèle « memo », ajouté le 2026-12-22 pour que
+       chaque attestation délivrée soit vérifiable publiquement), puis la
+       référence du registre, la mention « Annule et remplace » et l'étiquette
+       indiquant où vérifier. Place mesurée dans le cas le plus long (nom long,
+       DÉROGÉ, version corrigée) : une page, QR au-dessus du bandeau. */
+    .bas-document { display: flex; align-items: flex-end; gap: 3mm; }
+    .bas-document .qr { width: 22mm; height: 22mm; flex: 0 0 22mm; display: block; }
+    .etiquette-verif {
+        font-family: Arial, Helvetica, sans-serif;
+        font-size: 6.5pt; color: #444; line-height: 1.2; margin-top: .6mm;
+    }
+    .annule-remplace {
+        font-family: Arial, Helvetica, sans-serif;
+        font-size: 7.5pt; font-weight: bold; color: #222;
+        margin-top: 1mm; line-height: 1.2;
+    }
+    .reference {
+        font-family: "Courier New", monospace;
+        font-size: 6.5pt; color: #666; line-height: 1.2;
+    }
+
+    /* ── Pied de page : bandeau bleu à bord incurvé, texte blanc ─────────── */
+    /* Dessiné en SVG inline plutôt qu'en CSS : la courbe du modèle se reproduit
+       fidèlement et s'imprime sans dépendre du rendu des bordures arrondies. */
+    .pied {
+        position: absolute; left: 0; right: 0; bottom: 0;
+        height: 26mm;
+    }
+    .pied svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+    .pied .texte {
+        position: absolute; left: 0; right: 0; bottom: 3.5mm;
+        text-align: center; color: #fff;
+        font-family: Arial, Helvetica, sans-serif;
+        font-size: 8.5pt; letter-spacing: .2pt;
+    }
+
+    .filigrane {
+        position: absolute; top: 46%; left: 50%;
+        transform: translate(-50%, -50%) rotate(-28deg);
+        font-family: Arial, Helvetica, sans-serif;
+        font-size: 44pt; font-weight: bold;
+        color: rgba(179, 32, 23, .13);
+        letter-spacing: 4px; white-space: nowrap;
+        pointer-events: none; text-align: center;
+    }
+
+    @media print {
+        body { background: #fff; }
+        .barre { display: none; }
+        .page {
+            width: auto; height: 297mm; margin: 0;
+            box-shadow: none;
+            page-break-after: always; page-break-inside: avoid;
+        }
+        .page:last-child { page-break-after: auto; }
+    }
+</style>
+</head>
+<body>
+
+<% const incomplet = Array.isArray(manques) && manques.length > 0; %>
+
+<div class="barre">
+    <span class="compte"><%= attestations.length %> attestation<%= attestations.length > 1 ? 's' : '' %> d'authenticité</span>
+    <span><%= contexte.niveau %> — <%= contexte.filiere %> — <%= contexte.annee_academique %></span>
+    <button onclick="window.print()">Imprimer / Enregistrer en PDF</button>
+    <% if (incomplet) { %>
+        <span class="manques">
+            À renseigner avant délivrance : <%= manques.join(' · ') %>
+        </span>
+    <% } %>
+</div>
+
+<% attestations.forEach(function (a) { %>
+<%# Réimpression (phase 2) : un document déjà délivré est rendu avec les valeurs figées à son émission (date, signataire, représentant, session, établissement), jamais avec celles du jour. Sans a.rendu, rien ne change. %><% var rendu = a.rendu || {}; var date_delivrance = rendu.date_delivrance || locals.date_delivrance; var signataire = rendu.signataire !== undefined ? rendu.signataire : locals.signataire; var representant = rendu.representant !== undefined ? rendu.representant : locals.representant; var session_jury = rendu.session_jury !== undefined ? rendu.session_jury : locals.session_jury; var institution = rendu.institution || locals.institution; %>
+<div class="page">
+    <% if (incomplet) { %><div class="filigrane">DOCUMENT NON VALIDÉ<% if (locals.mention_filigrane) { %><br>— <%= locals.mention_filigrane %><% } %></div><% } %>
+
+    <div class="entete">
+        <div class="bloc-gris"></div>
+        <img src="/public/IIPEA-Photoroom.png" alt="<%= institution.sigle %>">
+        <div class="filet"></div>
+    </div>
+
+    <div class="date-lieu"><%= institution.lieu_delivrance %>, le <%= date_delivrance %></div>
+
+    <div class="titre-cadre"><h1>ATTESTATION D'AUTHENTICITÉ</h1></div>
+
+    <div class="corps">
+        <p>
+            <strong><%= institution.nom_majuscules %> (<%= institution.sigle %>),</strong>
+            sis à <%= institution.siege %>, Téléphone : <%= institution.telephones %>,
+            <%# `representant` et NON `signataire` : sur ce modèle, le Directeur
+                Général cité ici et la personne qui signe en bas de page sont deux
+                personnes différentes (décision du 2026-11-06). Permuter les deux
+                variables ferait signer le document par le mauvais nom. %>
+            E-mail : <%= institution.email %> représenté par
+            <% if (representant) { %>Monsieur <strong><%= representant %></strong><%
+               } else { %><span class="manquant">[nom du Directeur Général à renseigner]</span><% } %>,
+            Directeur Général atteste que :
+        </p>
+        <p>
+            L'étudiant(e)
+            <% if (a.titulaire.civilite) { %><%= a.titulaire.civilite %><% } %>
+            <span class="nom"><%= a.titulaire.nom %> <%= a.titulaire.prenoms %></span>
+            <% if (a.titulaire.date_naissance) { %>Né(e) le <%= a.titulaire.date_naissance %><% } %><%
+               if (a.titulaire.lieu_naissance) { %> à <%= a.titulaire.lieu_naissance.toUpperCase() %><% } %>,
+            a réussi au :
+        </p>
+        <p>
+            <% if (a.cursus.diplome) { %><strong><%= a.cursus.diplome %></strong><%
+               } else { %><span class="manquant">Intitulé du diplôme non défini pour le niveau <%= a.cursus.niveau %></span><% } %>,
+            <% if (session_jury) { %>
+                aux délibérations du jury de certification de <%= session_jury %>.
+            <% } else { %>
+                <span class="manquant">aux délibérations du jury de certification de [session à renseigner].</span>
+            <% } %>
+        </p>
+
+        <% if (a.resultat.sous_reserve) { %>
+        <div class="reserve">
+            Décision <strong>DÉROGÉ</strong> : l'admission au titre de ce parcours reste
+            soumise à la confirmation de l'administration.
+        </div>
+        <% } %>
+
+        <p>Cette attestation est authentique et conforme à l'original,</p>
+        <p>
+            En foi de quoi nous lui délivrons cette attestation pour servir et valoir
+            ce que de droit.
+        </p>
+    </div>
+
+    <%# Signataire du document — distinct du représentant nommé dans le corps. %>
+    <div class="signature">
+        <div>Le Directeur Général</div>
+        <div class="nom-signataire">
+            <% if (signataire) { %><%= signataire %>
+            <% } else { %><span class="manquant">Nom du signataire à renseigner</span><% } %>
+        </div>
+    </div>
+
+    <div class="bas-document">
+        <% if (locals.afficher_qr && a.qr_data_url) { %><img class="qr" src="<%= a.qr_data_url %>" alt="Vérification"><% } %>
+        <div>
+            <div class="reference"><%= a.reference %></div><% if (a.annule_et_remplace) { %><div class="annule-remplace">Annule et remplace l'attestation n° <%= a.annule_et_remplace %></div><% } %>
+            <% if (locals.afficher_qr && a.qr_data_url && locals.etiquette_verification) { %><div class="etiquette-verif">Vérification : <%= locals.etiquette_verification %></div><% } %>
+        </div>
+    </div>
+
+    <div class="pied">
+        <svg viewBox="0 0 210 26" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg">
+            <!-- Courbe or, puis bandeau bleu : les deux arcs du modèle. -->
+            <path d="M0,13 C58,1 150,1 210,9 L210,26 L0,26 Z" fill="#c99a3f"/>
+            <path d="M0,17 C58,5 150,5 210,13 L210,26 L0,26 Z" fill="#1b3a63"/>
+        </svg>
+        <div class="texte">
+            Email: <%= institution.email %> ----- Site web: <%= institution.site %>
+            ----- Contacts: <%= institution.telephones.replace('(+225) ', '00225 ') %>
+        </div>
+    </div>
+</div>
+<% }); %>
+
+</body>
+</html>

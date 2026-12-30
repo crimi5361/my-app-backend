@@ -23,3 +23,12 @@ migrations/*
 !migrations/sql_2/
 migrations/sql_2/*
 !migrations/sql_2/046_caisse_par_site.sql
+# Documents délivrés (attestations, registre, QR, diplômes) — à appliquer dans l'ordre 047 → 050.
+!migrations/sql_2/047_sessions_jury_registre_attestations.sql
+!migrations/sql_2/047_sessions_jury_registre_attestations_annulation.sql
+!migrations/sql_2/048_cycle_vie_documents_delivres.sql
+!migrations/sql_2/048_cycle_vie_documents_delivres_annulation.sql
+!migrations/sql_2/049_reemission_autorisee.sql
+!migrations/sql_2/049_reemission_autorisee_annulation.sql
+!migrations/sql_2/050_diplomes.sql
+!migrations/sql_2/050_diplomes_annulation.sql
