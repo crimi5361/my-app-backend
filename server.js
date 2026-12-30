@@ -151,6 +151,7 @@ const apiRoutes = [
   { path: '/api/attestations',              route: require('./routes/attestation.routes') },
   { path: '/api/diplomes',                  route: require('./routes/diplome.routes') },
   { path: '/api/verification-documents',    route: require('./routes/verificationDocument.routes') },
+  { path: '/api/listes-ministere',          route: require('./routes/listesMinistere.routes') },
 
   // Évaluations & notes
   { path: '/api/notes',       route: require('./routes/notes.routes') },
